@@ -8,6 +8,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from pythia.backtest import run_backtest, run_position_backtest
+from pythia.env import load_dotenv
 from pythia.data import ASSETS, EXTRA_LABELS, fmt_price, get_asset, load_extras, load_prices
 from pythia.features import rsi
 from pythia.model import forecast, score
@@ -16,6 +17,7 @@ from pythia.volatility import MODELS as VOL_MODELS
 from pythia.volatility import forecast_vol, regime_label, vol_target_position
 
 st.set_page_config(page_title="Pythia", page_icon="🔮", layout="wide")
+load_dotenv()  # ANTHROPIC_API_KEY (tùy chọn) để chấm cảm xúc tin bằng Claude
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -44,8 +46,8 @@ def get_vol(asset_key: str, horizon: int, last_date: str):
 
 
 @st.cache_data(ttl=30 * 60, show_spinner=False)
-def get_headlines(query: str, lang: str):
-    return fetch_headlines(query, lang)
+def get_headlines(query: str, lang: str, asset: str):
+    return fetch_headlines(query, lang, asset=asset)
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -379,7 +381,7 @@ with tab_news:
     # ---- Tiêu đề tin mới nhất
     if cfg.headline_query:
         try:
-            hs = get_headlines(cfg.headline_query, cfg.headline_lang)
+            hs = get_headlines(cfg.headline_query, cfg.headline_lang, f"{asset_name} ({ticker})")
         except Exception as e:  # noqa: BLE001
             hs = None
             st.warning(f"Không tải được tin từ Google News: {e}")
@@ -391,17 +393,25 @@ with tab_news:
                       f"{hs.score:+.2f}" if hs.score == hs.score else None, delta_color="off")
             n2.metric("Tin tích cực", hs.n_pos)
             n3.metric("Tin tiêu cực", hs.n_neg)
-            n4.metric("Không rõ cảm xúc", hs.n_neutral)
-            rows = [{"": "🟢" if h.score > 0 else "🔴" if h.score < 0 else "⚪",
+            n4.metric("Trung lập / không liên quan" if hs.method == "llm" else "Không rõ cảm xúc", hs.n_neutral)
+            if hs.summary:
+                st.info(f"💬 **Claude tóm tắt:** {hs.summary}")
+            rows = [{"": "🟢" if h.score > 0 else "🔴" if h.score < 0 else ("➖" if not h.relevant else "⚪"),
                      "Thời gian": h.published.tz_localize("UTC").tz_convert("Asia/Ho_Chi_Minh").strftime("%d/%m %H:%M")
                      if pd.notna(h.published) else "",
                      "Tiêu đề": h.title, "Nguồn": h.source, "Link": h.link} for h in hs.headlines]
             if rows:
                 st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True, height=360,
                              column_config={"Link": st.column_config.LinkColumn("Link", display_text="Mở")})
-            st.caption("Điểm cảm xúc chấm bằng từ điển từ khóa tài chính (tiếng Anh + tiếng Việt), ví dụ \"bứt phá\", "
-                       "\"lao dốc\", \"rally\", \"plunge\". Cách này nhanh và minh bạch nhưng không hiểu ngữ cảnh "
-                       "(câu hỏi, phủ định, mỉa mai), nên chỉ nên đọc như tổng quan.")
+            if hs.method == "llm":
+                st.caption("Điểm cảm xúc do **Claude** chấm: đọc hiểu cả câu (phủ định, câu hỏi, \"giảm lỗ\" là tin tốt) và "
+                           "loại tin không liên quan đến giá (➖). Kết quả được cache theo danh sách tin, mở lại không tốn thêm phí.")
+            else:
+                st.caption("Điểm cảm xúc chấm bằng **từ điển** từ khóa tài chính (tiếng Anh + tiếng Việt), ví dụ \"bứt phá\", "
+                           "\"lao dốc\", \"rally\", \"plunge\". Nhanh, miễn phí nhưng không hiểu ngữ cảnh (câu hỏi, phủ định).")
+                if hs.llm_error:
+                    st.caption(f"Muốn chấm bằng Claude cho chính xác hơn: thêm `ANTHROPIC_API_KEY=...` vào file `.env` "
+                               f"rồi khởi động lại app. (Hiện tại: {hs.llm_error})")
 
     # ---- Fear & Greed
     if cfg.fear_greed:

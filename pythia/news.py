@@ -204,6 +204,7 @@ class Headline:
     link: str
     published: pd.Timestamp
     score: float
+    relevant: bool = True
 
 
 @dataclass
@@ -213,7 +214,21 @@ class HeadlineSentiment:
     score: float = float("nan")   # trung bình điểm các tin có cảm xúc rõ (khác 0)
     n_pos: int = 0
     n_neg: int = 0
-    n_neutral: int = 0
+    n_neutral: int = 0            # gồm cả tin không liên quan (khi chấm bằng Claude)
+    method: str = "lexicon"       # "lexicon" (từ điển) hoặc "llm" (Claude)
+    summary: str = ""             # tóm tắt 1-2 câu (chỉ khi chấm bằng Claude)
+    llm_error: str = ""           # lý do không dùng được Claude, nếu có
+
+    def aggregate(self) -> None:
+        scored = [h.score for h in self.headlines if h.relevant and h.score != 0]
+        self.n_pos = sum(x > 0 for x in scored)
+        self.n_neg = sum(x < 0 for x in scored)
+        self.n_neutral = len(self.headlines) - len(scored)
+        self.score = float(np.mean(scored)) if scored else float("nan")
+
+    @property
+    def method_label(self) -> str:
+        return "Claude" if self.method == "llm" else "từ điển"
 
     @property
     def label(self) -> str:
@@ -246,8 +261,11 @@ def parse_rss(xml_bytes: bytes) -> list[Headline]:
 
 
 def fetch_headlines(query: str, lang: str = "en", days: int = 3, limit: int = 40,
-                    force: bool = False) -> HeadlineSentiment:
-    """Tiêu đề tin mới nhất về `query` từ Google News, kèm điểm cảm xúc."""
+                    force: bool = False, llm: bool = True, asset: str = "") -> HeadlineSentiment:
+    """Tiêu đề tin mới nhất về `query` từ Google News, kèm điểm cảm xúc.
+
+    llm=True: chấm bằng Claude nếu có API key (xem pythia/llm_sentiment.py),
+    lỗi thì giữ điểm từ điển và ghi lý do vào `llm_error`."""
     CACHE_DIR.mkdir(exist_ok=True)
     slug = re.sub(r"[^\w]+", "_", _norm(query)).strip("_")
     path = CACHE_DIR / f"headlines_{lang}_{slug}.xml"
@@ -261,13 +279,29 @@ def fetch_headlines(query: str, lang: str = "en", days: int = 3, limit: int = 40
                 raise
     items = sorted(parse_rss(path.read_bytes()), key=lambda h: h.published, reverse=True)[:limit]
     out = HeadlineSentiment(query, items)
-    scored = [h.score for h in items if h.score != 0]
-    out.n_pos = sum(s > 0 for s in scored)
-    out.n_neg = sum(s < 0 for s in scored)
-    out.n_neutral = len(items) - len(scored)
-    if scored:
-        out.score = float(np.mean(scored))
+    if llm and items:
+        apply_llm_scores(out, asset or query)
+    out.aggregate()
     return out
+
+
+def apply_llm_scores(hs: HeadlineSentiment, asset: str, client=None) -> bool:
+    """Thay điểm từ điển bằng điểm của Claude. Trả về True nếu thành công."""
+    from .llm_sentiment import describe_error, llm_enabled, score_with_claude
+
+    if not llm_enabled():
+        return False
+    try:
+        res = score_with_claude(asset, hs.headlines, client=client)
+    except Exception as e:  # noqa: BLE001  thiếu key, mất mạng, hết hạn mức... -> dùng từ điển
+        hs.llm_error = describe_error(e)
+        return False
+    for i, h in enumerate(hs.headlines):
+        if i in res.scores:
+            h.score = res.scores[i]
+            h.relevant = res.relevant[i]
+    hs.method, hs.summary = "llm", res.summary
+    return True
 
 
 # ------------------------------------------------------------------ Feature

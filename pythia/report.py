@@ -48,7 +48,8 @@ def attach_news(s: AssetSummary, cfg: AssetConfig) -> None:
     (research/news_ablation.py), nên không sinh cảnh báo. Lỗi mạng thì bỏ qua."""
     if cfg.headline_query:
         try:
-            s.news = fetch_headlines(cfg.headline_query, cfg.headline_lang, force=True)
+            s.news = fetch_headlines(cfg.headline_query, cfg.headline_lang, force=True,
+                                     asset=f"{s.name} ({cfg.ticker})")
         except Exception:  # noqa: BLE001
             pass
     if cfg.fear_greed:
@@ -60,7 +61,8 @@ def attach_news(s: AssetSummary, cfg: AssetConfig) -> None:
 
 def news_line(n: HeadlineSentiment) -> str:
     icon = {"Tích cực": "🟢", "Tiêu cực": "🔴", "Trung lập": "⚪"}.get(n.label, "⚪")
-    return f"📰 Tin tức 3 ngày: {icon} <b>{n.label}</b> ({n.n_pos} tốt / {n.n_neg} xấu / {len(n.headlines)} tin)"
+    return (f"📰 Tin tức 3 ngày: {icon} <b>{n.label}</b> "
+            f"({n.n_pos} tốt / {n.n_neg} xấu / {len(n.headlines)} tin, chấm bởi {n.method_label})")
 
 
 def top_headline(n: HeadlineSentiment):
@@ -130,6 +132,8 @@ def format_asset(s: AssetSummary, horizon: int) -> str:
         lines.append(f"😨 Fear &amp; Greed: <b>{s.fng:.0f}</b> ({fng_label(s.fng)})")
     if s.news is not None and s.news.headlines:
         lines.append(news_line(s.news))
+        if s.news.summary:
+            lines.append(f"   💬 <i>{escape(s.news.summary)}</i>")
         h = top_headline(s.news)
         if h is not None:
             src = f" ({escape(h.source)})" if h.source else ""
@@ -153,6 +157,9 @@ def format_report(summaries: list[AssetSummary], horizon: int, errors: list[str]
                       "Dự báo biến động đáng tin hơn nhiều.")
     if any(s.news is not None or s.fng is not None for s in summaries):
         footer.append("Tin tức &amp; Fear/Greed chỉ là bối cảnh: kiểm định chưa thấy chúng giúp dự báo tốt hơn.")
+    llm_errors = {s.news.llm_error for s in summaries if s.news is not None and s.news.llm_error}
+    if llm_errors:
+        footer.append("Tin tức chấm bằng từ điển vì không dùng được Claude: " + escape("; ".join(sorted(llm_errors))) + ".")
     footer.append("Công cụ nghiên cứu, không phải khuyến nghị đầu tư.")
     blocks.append("<i>" + "\n".join(footer) + "</i>")
     return "\n\n".join(blocks)

@@ -33,6 +33,7 @@ python3 -m venv .venv
 | `pythia/volatility.py` | Dự báo biến động: features HAR/Parkinson, walk-forward, hiệu chỉnh lệch (smearing), QLIKE, vol-targeting |
 | `pythia/backtest.py` | Backtest theo ngưỡng xác suất và theo tỉ trọng liên tục, có phí giao dịch |
 | `pythia/news.py` | Tin tức: GDELT (sắc thái + độ nóng theo ngày), Fear & Greed, Google News RSS + chấm điểm bằng từ điển Anh/Việt |
+| `pythia/llm_sentiment.py` | Chấm cảm xúc tiêu đề bằng Claude (hiểu ngữ cảnh, lọc tin không liên quan, tóm tắt tiếng Việt), cache theo danh sách tin |
 | `research/news_ablation.py` | Thí nghiệm: thêm feature tin tức vào mô hình có giúp gì không (kết quả trong `news_ablation.csv`) |
 | `app.py` | Giao diện Streamlit |
 
@@ -74,7 +75,20 @@ Vì vậy tin tức chỉ hiển thị làm bối cảnh, không đưa vào mô 
 
 Giới hạn: GDELT có rất ít tin về từng mã Việt Nam nên lịch sử dùng chung tin chứng khoán của báo chí Việt Nam;
 GDELT giới hạn 1 request / 5 giây nên lần tải đầu mất vài phút (app chỉ tải khi bấm nút, sau đó cache).
-Chấm điểm tiêu đề bằng từ điển từ khóa: nhanh, miễn phí, nhưng không hiểu phủ định hay câu hỏi.
+
+### Chấm cảm xúc bằng Claude (tùy chọn)
+
+Mặc định tiêu đề được chấm bằng từ điển từ khóa: nhanh, miễn phí, nhưng không hiểu phủ định hay câu hỏi
+("Vì sao giá giảm? Có nên mua?" bị tính là tin xấu). Có API key Anthropic thì Claude sẽ chấm thay:
+hiểu cả câu, loại tin không liên quan đến giá, và viết 1-2 câu tóm tắt tiếng Việt cho mỗi tài sản.
+
+1. Tạo key tại [console.anthropic.com](https://console.anthropic.com) → *API Keys*.
+2. Thêm vào `.env`: `ANTHROPIC_API_KEY=sk-ant-...` (app và bot đều đọc file này).
+3. Cho bot trên GitHub Actions: `gh secret set ANTHROPIC_API_KEY` (dán key khi được hỏi).
+
+Mặc định dùng `claude-opus-5-5` với effort thấp, mỗi tài sản 1 request (~40 tiêu đề), kết quả cache
+theo danh sách tin nên mở lại app không tốn thêm. Đổi model bằng `PYTHIA_LLM_MODEL`
+(VD `claude-haiku-5-5` rẻ hơn nhiều), tắt bằng `PYTHIA_LLM=0`. Lỗi API hay hết hạn mức thì tự quay về từ điển.
 
 ## 🤖 Bot Telegram báo cáo hằng ngày
 

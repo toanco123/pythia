@@ -11,6 +11,7 @@ Cấu hình qua biến môi trường (hoặc file .env cùng thư mục):
     TELEGRAM_CHAT_ID=123456789          # nhiều người nhận: cách nhau bằng dấu phẩy
     PYTHIA_HORIZON=5                    # tùy chọn, số phiên dự báo
     PYTHIA_ASSETS=BTC-USD,ETH-USD,FPT.VN  # tùy chọn, mặc định tất cả tài sản trong pythia/data.py
+    ANTHROPIC_API_KEY=sk-ant-...        # tùy chọn, chấm cảm xúc tin bằng Claude (không có thì dùng từ điển)
 """
 from __future__ import annotations
 
@@ -18,23 +19,14 @@ import argparse
 import os
 import sys
 import warnings
-from pathlib import Path
 
 warnings.filterwarnings("ignore")
 
 
-def load_dotenv(path: Path) -> None:
-    if not path.exists():
-        return
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
-
-
 def main() -> int:
-    load_dotenv(Path(__file__).resolve().parent / ".env")
+    from pythia.env import load_dotenv
+
+    load_dotenv()
     ap = argparse.ArgumentParser(description="Pythia Telegram bot")
     ap.add_argument("--dry-run", action="store_true", help="in báo cáo, không gửi")
     ap.add_argument("--find-chat-id", action="store_true", help="liệt kê chat_id đã nhắn cho bot")
