@@ -10,6 +10,9 @@ Ngoài ra nhập được **mã bất kỳ trên Yahoo Finance** ngay trên giao
 - **🌊 Biến động**: dự báo biến động N phiên tới bằng Naive / EWMA / HAR / Gradient boosting.
   Có tín hiệu thật: HAR giảm sai số (QLIKE) 28–52% so với naive trên BTC. Ứng dụng vào
   vol-targeting giúp giảm max drawdown BTC từ -83% xuống -62% với Sharpe tương đương.
+- **📰 Tin tức & tâm lý**: tiêu đề tin 3 ngày qua (Google News, có tiếng Việt) chấm điểm cảm xúc,
+  Crypto Fear & Greed Index, lịch sử sắc thái và độ nóng tin tức (GDELT, từ 2017).
+  Kiểm định cho thấy tin tức **không** cải thiện dự báo (xem bên dưới), nên chỉ hiển thị làm bối cảnh.
 
 ## Chạy
 
@@ -29,6 +32,8 @@ python3 -m venv .venv
 | `pythia/model.py` | Gradient boosting, kiểm định walk-forward có purge (không rò rỉ tương lai) |
 | `pythia/volatility.py` | Dự báo biến động: features HAR/Parkinson, walk-forward, hiệu chỉnh lệch (smearing), QLIKE, vol-targeting |
 | `pythia/backtest.py` | Backtest theo ngưỡng xác suất và theo tỉ trọng liên tục, có phí giao dịch |
+| `pythia/news.py` | Tin tức: GDELT (sắc thái + độ nóng theo ngày), Fear & Greed, Google News RSS + chấm điểm bằng từ điển Anh/Việt |
+| `research/news_ablation.py` | Thí nghiệm: thêm feature tin tức vào mô hình có giúp gì không (kết quả trong `news_ablation.csv`) |
 | `app.py` | Giao diện Streamlit |
 
 ## Thêm tài sản
@@ -50,10 +55,31 @@ python3 -m venv .venv
 
 > Công cụ nghiên cứu, không phải khuyến nghị đầu tư.
 
+## 📰 Tin tức có giúp dự báo không?
+
+Thêm feature tin tức (sắc thái GDELT trung bình 7 ngày, z-score sắc thái và độ nóng so với 90 ngày,
+Fear & Greed cho crypto; chỉ dùng tin đến hết *hôm trước*) rồi kiểm định walk-forward từ 06/2019:
+
+| Tài sản | Biến động 5 phiên (tốt hơn naive): không tin → có tin | 20 phiên | AUC xu hướng 5 phiên |
+|---|---|---|---|
+| Bitcoin | +21% → +19% | +38% → +35% | 0.53 → 0.50 |
+| Ethereum | +20% → +19% | +31% → +29% | 0.48 → 0.49 |
+| Vàng | +4% → +4% | +20% → +20% | 0.49 → 0.50 |
+| VN30 ETF | +38% → +38% | +61% → +61% | 0.45 → 0.42 |
+| FPT | +21% → +21% | +39% → +39% | 0.50 → 0.48 |
+| VCB | +22% → +22% | +45% → +44% | 0.50 → 0.49 |
+
+Không cải thiện: khi tin đã lên báo thì giá đã phản ứng, và thông tin đó đã nằm trong biến động quá khứ.
+Vì vậy tin tức chỉ hiển thị làm bối cảnh, không đưa vào mô hình và không sinh cảnh báo.
+
+Giới hạn: GDELT có rất ít tin về từng mã Việt Nam nên lịch sử dùng chung tin chứng khoán của báo chí Việt Nam;
+GDELT giới hạn 1 request / 5 giây nên lần tải đầu mất vài phút (app chỉ tải khi bấm nút, sau đó cache).
+Chấm điểm tiêu đề bằng từ điển từ khóa: nhanh, miễn phí, nhưng không hiểu phủ định hay câu hỏi.
+
 ## 🤖 Bot Telegram báo cáo hằng ngày
 
 Mỗi sáng 8h (giờ Việt Nam) bot gửi tóm tắt từng tài sản (mặc định tất cả; chọn bớt bằng `PYTHIA_ASSETS=BTC-USD,FPT.VN` trong `.env` hoặc *Variables* của GitHub Actions): giá, biến động dự báo + mức độ, vùng ±1σ,
-tỉ trọng gợi ý (vol-targeting), xác suất tăng, funding, kèm **cảnh báo** khi:
+tỉ trọng gợi ý (vol-targeting), xác suất tăng, funding, Fear & Greed (crypto), cảm xúc tin tức 3 ngày + tiêu đề nổi bật, kèm **cảnh báo** khi:
 biến động ở mức Rất cao (> 90% lịch sử) · phiên vừa rồi dao động > 2 lần bình thường · biến động dự báo tăng > 25% · funding cực đoan (> ±30%/năm).
 
 ### 1. Tạo bot

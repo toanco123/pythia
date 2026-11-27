@@ -18,24 +18,37 @@ class AssetConfig:
     funding_symbol: str = ""        # mã hợp đồng perpetual trên Binance (nếu có "funding")
     currency: str = "USD"           # "USD" hoặc "VND", chỉ để hiển thị
     target_vol: float = 0.20        # biến động mục tiêu mặc định cho vol-targeting (năm hóa)
+    news_query: str = ""            # truy vấn GDELT (lịch sử sắc thái tin tức), "" = không dùng
+    headline_query: str = ""        # truy vấn Google News cho tiêu đề tin mới nhất
+    headline_lang: str = "en"       # "en" hoặc "vi"
+    fear_greed: bool = False        # dùng Crypto Fear & Greed Index
 
 
-def _crypto(ticker: str, binance: str, target: float) -> AssetConfig:
-    return AssetConfig(ticker, 365, ("dxy", "funding"), funding_symbol=binance, target_vol=target)
+def _crypto(ticker: str, binance: str, target: float, name: str) -> AssetConfig:
+    return AssetConfig(ticker, 365, ("dxy", "funding"), funding_symbol=binance, target_vol=target,
+                       news_query=name, headline_query=name, fear_greed=True)
 
 
-def _vn(ticker: str, target: float = 0.25) -> AssetConfig:
-    return AssetConfig(ticker, 250, ("dxy",), currency="VND", target_vol=target)
+# GDELT có rất ít tin về từng mã Việt Nam (nhiều ngày không có bài nào), nên lịch sử tin tức
+# dùng chung cho cả thị trường: tin chứng khoán từ các báo Việt Nam. Tiêu đề mới nhất thì theo từng mã.
+VN_NEWS_QUERY = "sourcecountry:VM stock"
+
+
+def _vn(ticker: str, target: float = 0.25, headline: str = "") -> AssetConfig:
+    code = ticker.split(".")[0]
+    return AssetConfig(ticker, 250, ("dxy",), currency="VND", target_vol=target, news_query=VN_NEWS_QUERY,
+                       headline_query=headline or f"cổ phiếu {code}", headline_lang="vi")
 
 
 ASSETS: dict[str, AssetConfig] = {
     # Crypto
-    "Bitcoin (BTC)": _crypto("BTC-USD", "BTCUSDT", 0.45),
-    "Ethereum (ETH)": _crypto("ETH-USD", "ETHUSDT", 0.60),
+    "Bitcoin (BTC)": _crypto("BTC-USD", "BTCUSDT", 0.45, "bitcoin"),
+    "Ethereum (ETH)": _crypto("ETH-USD", "ETHUSDT", 0.60, "ethereum"),
     # Hàng hóa
-    "Vàng (Gold futures)": AssetConfig("GC=F", 252, ("dxy",), target_vol=0.13),
+    "Vàng (Gold futures)": AssetConfig("GC=F", 252, ("dxy",), target_vol=0.13,
+                                         news_query='"gold price"', headline_query="gold price"),
     # Cổ phiếu Việt Nam (HOSE). Yahoo không có lịch sử VN-Index -> dùng ETF mô phỏng VN30
-    "VN30 (ETF E1VFVN30)": _vn("E1VFVN30.VN", 0.18),
+    "VN30 (ETF E1VFVN30)": _vn("E1VFVN30.VN", 0.18, headline="VN-Index chứng khoán"),
     "FPT": _vn("FPT.VN"),
     "Vietcombank (VCB)": _vn("VCB.VN"),
     "Hòa Phát (HPG)": _vn("HPG.VN", 0.30),
@@ -49,10 +62,10 @@ def custom_asset(ticker: str) -> AssetConfig:
     """Cấu hình đoán từ mã Yahoo bất kỳ: crypto (-USD) giao dịch 365 ngày, .VN là cổ phiếu Việt Nam."""
     t = ticker.strip().upper()
     if t.endswith("-USD"):
-        return AssetConfig(t, 365, ("dxy",), target_vol=0.50)
+        return AssetConfig(t, 365, ("dxy",), target_vol=0.50, headline_query=f"{t[:-4]} crypto", fear_greed=True)
     if t.endswith(".VN"):
         return _vn(t)
-    return AssetConfig(t, 252, ("dxy",))
+    return AssetConfig(t, 252, ("dxy",), headline_query=f"{t} stock")
 
 
 def get_asset(key: str) -> AssetConfig:

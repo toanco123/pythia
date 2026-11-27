@@ -9,6 +9,7 @@ import pandas as pd
 
 from .data import ASSETS, AssetConfig, fmt_price, get_asset, load_extras, load_prices
 from .model import forecast
+from .news import HeadlineSentiment, fetch_headlines, fng_label, load_fear_greed
 from .volatility import MODELS as VOL_MODELS
 from .volatility import forecast_vol, regime_label
 
@@ -37,7 +38,36 @@ class AssetSummary:
     prob_up: float
     trend_auc: float
     funding_ann: float | None = None
+    news: HeadlineSentiment | None = None
+    fng: float | None = None
     alerts: list = field(default_factory=list)
+
+
+def attach_news(s: AssetSummary, cfg: AssetConfig) -> None:
+    """Cảm xúc tin tức chỉ để tham khảo: kiểm định cho thấy nó không cải thiện mô hình
+    (research/news_ablation.py), nên không sinh cảnh báo. Lỗi mạng thì bỏ qua."""
+    if cfg.headline_query:
+        try:
+            s.news = fetch_headlines(cfg.headline_query, cfg.headline_lang, force=True)
+        except Exception:  # noqa: BLE001
+            pass
+    if cfg.fear_greed:
+        try:
+            s.fng = float(load_fear_greed().iloc[-1])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def news_line(n: HeadlineSentiment) -> str:
+    icon = {"Tích cực": "🟢", "Tiêu cực": "🔴", "Trung lập": "⚪"}.get(n.label, "⚪")
+    return f"📰 Tin tức 3 ngày: {icon} <b>{n.label}</b> ({n.n_pos} tốt / {n.n_neg} xấu / {len(n.headlines)} tin)"
+
+
+def top_headline(n: HeadlineSentiment):
+    """Tin mới nhất trong số tin có cảm xúc rõ, nghiêng theo chiều chiếm đa số."""
+    sign = 1 if n.n_pos >= n.n_neg else -1
+    picks = [h for h in n.headlines if h.score * sign > 0]
+    return picks[0] if picks else None
 
 
 def summarize_asset(name: str, df: pd.DataFrame, extras: dict, horizon: int, cfg: AssetConfig,
@@ -96,6 +126,14 @@ def format_asset(s: AssetSummary, horizon: int) -> str:
     lines.append(f"🧭 P(tăng {horizon} phiên): {s.prob_up:.0%}{'*' if s.trend_auc < 0.52 else ''}")
     if s.funding_ann is not None:
         lines.append(f"💸 Funding: {s.funding_ann:+.1%}/năm")
+    if s.fng is not None:
+        lines.append(f"😨 Fear &amp; Greed: <b>{s.fng:.0f}</b> ({fng_label(s.fng)})")
+    if s.news is not None and s.news.headlines:
+        lines.append(news_line(s.news))
+        h = top_headline(s.news)
+        if h is not None:
+            src = f" ({escape(h.source)})" if h.source else ""
+            lines.append(f'   └ <a href="{escape(h.link, quote=True)}">{escape(h.title[:110])}</a>{src}')
     for a in s.alerts:
         lines.append(f"⚠️ {a}")
     return "\n".join(lines)
@@ -113,6 +151,8 @@ def format_report(summaries: list[AssetSummary], horizon: int, errors: list[str]
     if any(s.trend_auc < 0.52 for s in summaries):
         footer.append("* Mô hình dự báo hướng chưa hơn đoán mò trong kiểm định: chỉ tham khảo. "
                       "Dự báo biến động đáng tin hơn nhiều.")
+    if any(s.news is not None or s.fng is not None for s in summaries):
+        footer.append("Tin tức &amp; Fear/Greed chỉ là bối cảnh: kiểm định chưa thấy chúng giúp dự báo tốt hơn.")
     footer.append("Công cụ nghiên cứu, không phải khuyến nghị đầu tư.")
     blocks.append("<i>" + "\n".join(footer) + "</i>")
     return "\n\n".join(blocks)
@@ -130,7 +170,9 @@ def build_daily_report(horizon: int = 5, asset_keys: list[str] | None = None) ->
         try:
             df = load_prices(cfg.ticker, force=True)
             extras = load_extras(cfg, force=True)
-            summaries.append(summarize_asset(name, df, extras, horizon, cfg))
+            summary = summarize_asset(name, df, extras, horizon, cfg)
+            attach_news(summary, cfg)
+            summaries.append(summary)
         except Exception as e:  # noqa: BLE001  một tài sản lỗi không làm hỏng cả báo cáo
             errors.append(f"{name}: {e}")
     return format_report(summaries, horizon, errors), sum(len(s.alerts) for s in summaries)

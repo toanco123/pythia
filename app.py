@@ -11,6 +11,7 @@ from pythia.backtest import run_backtest, run_position_backtest
 from pythia.data import ASSETS, EXTRA_LABELS, fmt_price, get_asset, load_extras, load_prices
 from pythia.features import rsi
 from pythia.model import forecast, score
+from pythia.news import fetch_headlines, fng_label, load_fear_greed, load_news_history, news_cached
 from pythia.volatility import MODELS as VOL_MODELS
 from pythia.volatility import forecast_vol, regime_label, vol_target_position
 
@@ -40,6 +41,22 @@ def get_forecast(asset_key: str, horizon: int, last_date: str, use_extras: bool)
 def get_vol(asset_key: str, horizon: int, last_date: str):
     cfg = get_asset(asset_key)
     return forecast_vol(get_prices(cfg.ticker), horizon, cfg.periods_per_year, get_extras(asset_key))
+
+
+@st.cache_data(ttl=30 * 60, show_spinner=False)
+def get_headlines(query: str, lang: str):
+    return fetch_headlines(query, lang)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_fng() -> pd.Series:
+    return load_fear_greed()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_news_history(query: str) -> pd.DataFrame:
+    # Chỉ để xem biểu đồ: cache cũ tới 3 ngày vẫn dùng được, tránh chờ GDELT mỗi lần mở app
+    return load_news_history(query, ttl=3 * 24 * 3600)
 
 
 MIN_HISTORY = 800  # walk-forward cần ~500 phiên train + vài trăm phiên kiểm định
@@ -130,7 +147,7 @@ c4.metric(f"Biên độ dự kiến (±1σ, {horizon} phiên)", f"±{expected_mo
 price_range = f"{fmt_price(last * (1 - expected_move), currency)} – {fmt_price(last * (1 + expected_move), currency)}"
 c4.caption("Vùng giá: " + price_range.replace("$", "\\$"))
 
-tab_trend, tab_vol = st.tabs(["📈 Xu hướng (lên/xuống)", "🌊 Biến động"])
+tab_trend, tab_vol, tab_news = st.tabs(["📈 Xu hướng (lên/xuống)", "🌊 Biến động", "📰 Tin tức & tâm lý"])
 
 with tab_trend:
     conf = abs(res.latest_prob - 0.5)
@@ -354,6 +371,113 @@ with tab_vol:
         hist.update_layout(height=280, xaxis_tickformat=".0%", xaxis_title=f"Biến động {horizon} phiên (năm hóa)",
                            margin=dict(t=30, b=10, l=10, r=10), showlegend=False)
         st.plotly_chart(hist)
+
+with tab_news:
+    st.info("Cảm xúc tin tức ở đây là **bối cảnh**, không đưa vào mô hình: kiểm định trên 6 tài sản cho thấy thêm "
+            "feature tin tức không giúp dự báo biến động hay xu hướng tốt hơn (chi tiết cuối tab).")
+
+    # ---- Tiêu đề tin mới nhất
+    if cfg.headline_query:
+        try:
+            hs = get_headlines(cfg.headline_query, cfg.headline_lang)
+        except Exception as e:  # noqa: BLE001
+            hs = None
+            st.warning(f"Không tải được tin từ Google News: {e}")
+        if hs is not None:
+            st.subheader(f"🗞️ Báo chí 3 ngày qua nói gì về \"{cfg.headline_query}\"")
+            n1, n2, n3, n4 = st.columns(4)
+            icon = {"Tích cực": "🟢", "Tiêu cực": "🔴", "Trung lập": "⚪"}.get(hs.label, "⚪")
+            n1.metric("Cảm xúc chung", f"{icon} {hs.label}",
+                      f"{hs.score:+.2f}" if hs.score == hs.score else None, delta_color="off")
+            n2.metric("Tin tích cực", hs.n_pos)
+            n3.metric("Tin tiêu cực", hs.n_neg)
+            n4.metric("Không rõ cảm xúc", hs.n_neutral)
+            rows = [{"": "🟢" if h.score > 0 else "🔴" if h.score < 0 else "⚪",
+                     "Thời gian": h.published.tz_localize("UTC").tz_convert("Asia/Ho_Chi_Minh").strftime("%d/%m %H:%M")
+                     if pd.notna(h.published) else "",
+                     "Tiêu đề": h.title, "Nguồn": h.source, "Link": h.link} for h in hs.headlines]
+            if rows:
+                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True, height=360,
+                             column_config={"Link": st.column_config.LinkColumn("Link", display_text="Mở")})
+            st.caption("Điểm cảm xúc chấm bằng từ điển từ khóa tài chính (tiếng Anh + tiếng Việt), ví dụ \"bứt phá\", "
+                       "\"lao dốc\", \"rally\", \"plunge\". Cách này nhanh và minh bạch nhưng không hiểu ngữ cảnh "
+                       "(câu hỏi, phủ định, mỉa mai), nên chỉ nên đọc như tổng quan.")
+
+    # ---- Fear & Greed
+    if cfg.fear_greed:
+        try:
+            fng = get_fng()
+            st.subheader("😨 Crypto Fear & Greed Index")
+            g1, g2 = st.columns([1, 3])
+            g1.metric("Hôm nay", f"{fng.iloc[-1]:.0f} / 100", f"{fng.iloc[-1] - fng.iloc[-8]:+.0f} so với 7 ngày trước",
+                      delta_color="off")
+            g1.caption(f"**{fng_label(fng.iloc[-1])}**. 0 = sợ hãi tột độ, 100 = tham lam tột độ.")
+            fv_ = fng[fng.index >= view.index[0]]
+            ff = make_subplots(specs=[[{"secondary_y": True}]])
+            ff.add_trace(go.Scatter(x=view.index, y=view["close"], name=asset_name, line=dict(color="#94a3b8", width=1)),
+                         secondary_y=False)
+            ff.add_trace(go.Scatter(x=fv_.index, y=fv_, name="Fear & Greed", line=dict(color="#8b5cf6", width=1.5)),
+                         secondary_y=True)
+            for y0, y1, c in [(0, 25, "rgba(239,68,68,0.08)"), (75, 100, "rgba(16,185,129,0.08)")]:
+                ff.add_hrect(y0=y0, y1=y1, fillcolor=c, line_width=0, secondary_y=True)
+            ff.update_yaxes(range=[0, 100], secondary_y=True)
+            ff.update_layout(height=300, margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
+            with g2:
+                st.plotly_chart(ff)
+        except Exception as e:  # noqa: BLE001
+            st.warning(f"Không tải được Fear & Greed: {e}")
+
+    # ---- Lịch sử sắc thái tin tức (GDELT)
+    if cfg.news_query:
+        st.subheader("📈 Sắc thái & độ nóng tin tức theo thời gian (GDELT)")
+        if news_cached(cfg.news_query) or st.button("Tải lịch sử tin tức từ GDELT (~1–3 phút lần đầu)"):
+            try:
+                with st.spinner("Đang tải từ GDELT (giới hạn 1 request / 5 giây)..."):
+                    nh = get_news_history(cfg.news_query)
+                nv = nh[nh.index >= view.index[0]]
+                fg = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.5, 0.5],
+                                   specs=[[{"secondary_y": True}], [{}]])
+                fg.add_trace(go.Scatter(x=view.index, y=view["close"], name=asset_name,
+                                        line=dict(color="#94a3b8", width=1)), row=1, col=1)
+                tone7 = nv["tone"].rolling(7, min_periods=3).mean()
+                fg.add_trace(go.Scatter(x=tone7.index, y=tone7, name="Sắc thái (TB 7 ngày)",
+                                        line=dict(color="#0ea5e9", width=1.5)), row=1, col=1, secondary_y=True)
+                fg.add_trace(go.Bar(x=nv.index, y=nv["attention"], name="Độ nóng (% tin toàn cầu)",
+                                    marker_color="#f59e0b"), row=2, col=1)
+                fg.update_layout(height=420, margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.08))
+                st.plotly_chart(fg)
+                scope = ("tin chứng khoán từ báo chí Việt Nam (dùng chung cho mọi mã VN vì GDELT có quá ít tin về từng mã)"
+                         if cfg.currency == "VND" else f"truy vấn {cfg.news_query}")
+                st.caption(f"Nguồn: GDELT, {scope}. **Sắc thái** > 0 là tích cực, < 0 là tiêu cực. **Độ nóng** là tỉ lệ "
+                           "bài báo toàn cầu nhắc đến chủ đề; các đỉnh độ nóng thường trùng với giai đoạn biến động mạnh, "
+                           "nhưng chủ yếu là *cùng lúc* hoặc *sau* biến động giá, không phải trước.")
+            except Exception as e:  # noqa: BLE001
+                st.warning(f"GDELT không phản hồi ({e}). Thử lại sau vài phút.")
+
+    # ---- Kết quả kiểm định
+    with st.expander("🔬 Tin tức có giúp dự báo không? (kiểm định walk-forward)"):
+        st.markdown(
+            """
+Thêm feature tin tức (sắc thái GDELT trung bình 7 ngày, z-score sắc thái và độ nóng so với 90 ngày, Fear & Greed cho crypto)
+vào mô hình, dùng dữ liệu đến hết ngày *hôm trước* để tránh nhìn trước, kiểm định ngoài mẫu từ 06/2019:
+
+| Tài sản | Biến động 5 phiên: tốt nhất không tin → có tin | 20 phiên | AUC xu hướng 5 phiên: không tin → có tin |
+|---|---|---|---|
+| Bitcoin | +21% → +19% | +38% → +35% | 0.53 → 0.50 |
+| Ethereum | +20% → +19% | +31% → +29% | 0.48 → 0.49 |
+| Vàng | +4% → +4% | +20% → +20% | 0.49 → 0.50 |
+| VN30 ETF | +38% → +38% | +61% → +61% | 0.45 → 0.42 |
+| FPT | +21% → +21% | +39% → +39% | 0.50 → 0.48 |
+| VCB | +22% → +22% | +45% → +44% | 0.50 → 0.49 |
+
+*(% = giảm sai số QLIKE so với naive; mô hình tốt nhất gần như luôn là HAR)*
+
+**Kết luận:** tin tức không cải thiện dự báo. Lý do hợp lý: thị trường phản ánh tin rất nhanh, nên khi tin đã
+lên báo thì giá và biến động đã phản ứng, và thông tin đó đã nằm sẵn trong các feature biến động quá khứ.
+Tương quan đáng chú ý duy nhất: độ nóng tin tức tăng đi trước biến động cao hơn dự kiến một chút với cổ phiếu VN
+(ρ ≈ 0.1), quá yếu để cải thiện mô hình. Chạy lại: `python research/news_ablation.py`.
+            """
+        )
 
 with st.expander("ℹ️ Cách đọc kết quả & giới hạn"):
     st.markdown(
