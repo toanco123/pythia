@@ -1,0 +1,351 @@
+"""Pythia: demo dự báo xu hướng & biến động BTC / Vàng.  Chạy:  streamlit run app.py"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+
+from pythia.backtest import run_backtest, run_position_backtest
+from pythia.data import ASSETS, EXTRA_LABELS, load_extras, load_prices
+from pythia.features import rsi
+from pythia.model import forecast, score
+from pythia.volatility import MODELS as VOL_MODELS
+from pythia.volatility import forecast_vol, regime_label, vol_target_position
+
+st.set_page_config(page_title="Pythia", page_icon="🔮", layout="wide")
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_prices(ticker: str) -> pd.DataFrame:
+    return load_prices(ticker)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_extras(asset_name: str) -> dict:
+    return load_extras(ASSETS[asset_name])
+
+
+@st.cache_data(show_spinner=False)
+def get_forecast(asset_name: str, horizon: int, last_date: str, use_extras: bool):
+    # last_date nằm trong cache key: khi có dữ liệu mới thì tính lại
+    cfg = ASSETS[asset_name]
+    extras = get_extras(asset_name) if use_extras else None
+    return forecast(get_prices(cfg.ticker), horizon, extras)
+
+
+@st.cache_data(show_spinner=False)
+def get_vol(asset_name: str, horizon: int, last_date: str):
+    cfg = ASSETS[asset_name]
+    return forecast_vol(get_prices(cfg.ticker), horizon, cfg.periods_per_year, get_extras(asset_name))
+
+
+# ---------------- Sidebar ----------------
+st.sidebar.title("🔮 Pythia")
+asset_name = st.sidebar.selectbox("Tài sản", list(ASSETS))
+cfg = ASSETS[asset_name]
+ticker, periods_per_year = cfg.ticker, cfg.periods_per_year
+horizon = st.sidebar.select_slider("Dự báo cho bao nhiêu phiên tới", options=[1, 3, 5, 10, 20], value=5)
+chart_range = st.sidebar.select_slider("Hiển thị biểu đồ", options=["3T", "6T", "1N", "2N", "5N", "Tất cả"], value="1N")
+
+extra_names = ", ".join(EXTRA_LABELS[k].split(" (")[0] for k in cfg.extras)
+use_extras = st.sidebar.toggle(f"Dùng dữ liệu bổ sung ({extra_names})", value=True,
+                               help="Thêm các feature từ nguồn ngoài giá vào mô hình chính.")
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Backtest")
+threshold = st.sidebar.slider("Xu hướng: mua khi P(tăng) >", 0.40, 0.70, 0.55, 0.01)
+default_target = {365: 45, 252: 13}.get(periods_per_year, 20)
+target_vol = st.sidebar.slider("Biến động: mục tiêu vol-targeting (%/năm)", 5, 100, default_target, 1,
+                               key=f"tv_{asset_name}",
+                               help="Tỉ trọng nắm giữ = mục tiêu / biến động dự báo, tối đa 100% (không đòn bẩy).") / 100
+fee_bps = st.sidebar.number_input("Phí mỗi lần giao dịch (bps, 10 = 0.1%)", 0.0, 100.0, 10.0, 1.0)
+
+if st.sidebar.button("🔄 Tải lại dữ liệu"):
+    load_prices(ticker, force=True)
+    load_extras(cfg, force=True)
+    st.cache_data.clear()
+
+# ---------------- Data ----------------
+try:
+    with st.spinner(f"Đang tải dữ liệu {ticker}..."):
+        df = get_prices(ticker)
+        extras = get_extras(asset_name)
+except Exception as e:  # noqa: BLE001
+    st.error(f"Không tải được dữ liệu: {e}")
+    st.stop()
+
+for src, err in extras.get("_errors", {}).items():
+    st.warning(f"Không tải được {EXTRA_LABELS[src]}: {err}. Mô hình chạy tiếp mà không có nguồn này.")
+
+last_date = str(df.index[-1].date())
+with st.spinner("Đang huấn luyện các mô hình walk-forward (lần đầu ~1–2 phút)..."):
+    res_price = get_forecast(asset_name, horizon, last_date, False)
+    res_extra = get_forecast(asset_name, horizon, last_date, True)
+    vol = get_vol(asset_name, horizon, last_date)
+res = res_extra if use_extras else res_price
+
+ann = np.sqrt(periods_per_year)
+vol_daily = vol.latest[vol.best]                       # biến động ngày dự báo bởi mô hình tốt nhất
+expected_move = vol_daily * np.sqrt(horizon)          # ±1σ cho cả horizon
+regime, regime_icon = regime_label(vol.percentile)
+
+bt = run_backtest(df["close"], res.oos["prob_up"], threshold, fee_bps, periods_per_year)
+
+# ---------------- Header ----------------
+last, prev = df["close"].iloc[-1], df["close"].iloc[-2]
+st.title(f"{asset_name}  ·  {ticker}")
+sources = "Yahoo Finance" + (" · Binance (funding)" if "funding" in extras else "")
+st.caption(f"Dữ liệu đến ngày {df.index[-1]:%d/%m/%Y} · {len(df):,} phiên · nguồn {sources} · "
+           f"mô hình: {'giá + ' + extra_names if use_extras else 'chỉ dữ liệu giá'} ({len(res.feature_names)} features)")
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Giá đóng cửa", f"${last:,.2f}", f"{last / prev - 1:+.2%}")
+direction = "nghiêng TĂNG" if res.latest_prob >= 0.5 else "nghiêng GIẢM"
+c2.metric(f"Xác suất tăng sau {horizon} phiên", f"{res.latest_prob:.0%}",
+          f"{res.latest_prob - 0.5:+.0%} · {direction}")
+edge = res.accuracy - max(res.base_rate, 1 - res.base_rate)
+c3.metric(f"Biến động dự báo ({horizon} phiên tới)", f"{vol_daily * ann:.0%}/năm",
+          f"{vol_daily * ann - vol.current_ann:+.0%} so với 22 phiên qua", delta_color="inverse")
+c3.caption(f"{regime_icon} Mức **{regime}** · cao hơn {vol.percentile:.0%} lịch sử")
+c4.metric(f"Biên độ dự kiến (±1σ, {horizon} phiên)", f"±{expected_move:.1%}")
+c4.caption(f"Vùng giá: \\${last * (1 - expected_move):,.0f} – \\${last * (1 + expected_move):,.0f}")
+
+tab_trend, tab_vol = st.tabs(["📈 Xu hướng (lên/xuống)", "🌊 Biến động"])
+
+with tab_trend:
+    conf = abs(res.latest_prob - 0.5)
+    if conf < 0.05:
+        st.info("⚖️ Tín hiệu **trung tính**: mô hình không nghiêng rõ về phía nào.")
+    elif res.latest_prob > 0.5:
+        st.success(f"📈 Mô hình nghiêng về **tăng** trong {horizon} phiên tới (độ tin cậy {'cao' if conf > 0.12 else 'vừa'}).")
+    else:
+        st.warning(f"📉 Mô hình nghiêng về **giảm** trong {horizon} phiên tới (độ tin cậy {'cao' if conf > 0.12 else 'vừa'}).")
+    if edge <= 0 or res.auc < 0.52:
+        st.caption(
+            f"⚠️ Lưu ý: trong kiểm định ngoài mẫu, mô hình **chưa hơn đoán mò** "
+            f"(AUC {res.auc:.3f}, accuracy {res.accuracy:.1%} vs baseline {max(res.base_rate, 1 - res.base_rate):.1%}). "
+            "Đừng coi con số xác suất ở trên là đáng tin."
+        )
+
+    # ---------------- Price chart ----------------
+    offsets = {"3T": 90, "6T": 182, "1N": 365, "2N": 730, "5N": 1825}
+    view = df if chart_range == "Tất cả" else df[df.index >= df.index[-1] - pd.Timedelta(days=offsets[chart_range])]
+
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03,
+                        row_heights=[0.6, 0.2, 0.2],
+                        subplot_titles=("", "Xác suất tăng (ngoài mẫu)", "RSI 14"))
+    fig.add_trace(go.Candlestick(x=view.index, open=view["open"], high=view["high"], low=view["low"],
+                                 close=view["close"], name="Giá", showlegend=False), row=1, col=1)
+    for n, color in ((20, "#f59e0b"), (50, "#3b82f6"), (200, "#a855f7")):
+        fig.add_trace(go.Scatter(x=view.index, y=df["close"].rolling(n).mean().loc[view.index],
+                                 name=f"MA{n}", line=dict(width=1, color=color)), row=1, col=1)
+
+    # Vùng dự báo: hình nón ±1σ mở rộng theo căn bậc hai thời gian
+    future = pd.date_range(df.index[-1], periods=horizon + 1, freq="D" if periods_per_year == 365 else "B")
+    daily_sigma = vol_daily
+    spread = daily_sigma * np.sqrt(np.arange(horizon + 1))
+    fig.add_trace(go.Scatter(x=future, y=last * (1 + spread), mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=future, y=last * (1 - spread), mode="lines", fill="tonexty", line=dict(width=0),
+                             fillcolor="rgba(16,185,129,0.2)" if res.latest_prob >= 0.5 else "rgba(239,68,68,0.2)",
+                             name="Vùng ±1σ"), row=1, col=1)
+
+    p = res.oos["prob_up"].loc[res.oos.index >= view.index[0]]
+    fig.add_trace(go.Scatter(x=p.index, y=p, name="P(tăng)", line=dict(color="#10b981", width=1)), row=2, col=1)
+    fig.add_hline(y=threshold, line_dash="dot", line_color="gray", row=2, col=1)
+
+    r = rsi(df["close"]).loc[view.index]
+    fig.add_trace(go.Scatter(x=r.index, y=r, name="RSI", line=dict(color="#6366f1", width=1)), row=3, col=1)
+    for lvl in (30, 70):
+        fig.add_hline(y=lvl, line_dash="dot", line_color="gray", row=3, col=1)
+
+    fig.update_layout(height=750, xaxis_rangeslider_visible=False, margin=dict(t=30, b=10, l=10, r=10),
+                      legend=dict(orientation="h", y=1.04, x=0))
+    st.plotly_chart(fig, width="stretch")
+
+    # ---------------- Backtest ----------------
+    st.subheader("📊 Backtest walk-forward")
+    st.caption(
+        f"Mô hình được huấn luyện lại mỗi 30 phiên, **chỉ dùng dữ liệu quá khứ**. "
+        f"Chiến lược: nắm giữ khi P(tăng) > {threshold:.2f}, ngược lại cầm tiền mặt. Đã trừ phí {fee_bps:.0f} bps mỗi lần vào/ra."
+    )
+
+    left, right = st.columns([2, 1])
+    with left:
+        eq = go.Figure()
+        eq.add_trace(go.Scatter(x=bt.equity.index, y=bt.equity["strategy"], name="Chiến lược", line=dict(color="#10b981")))
+        eq.add_trace(go.Scatter(x=bt.equity.index, y=bt.equity["buy_hold"], name="Mua & giữ", line=dict(color="#94a3b8")))
+        eq.update_layout(height=380, yaxis_type="log", yaxis_title="Giá trị (1 = vốn ban đầu, thang log)",
+                         margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.08))
+        st.plotly_chart(eq, width="stretch")
+    with right:
+        fmt = {"Tổng lợi nhuận": "{:+.0%}", "CAGR": "{:+.1%}", "Sharpe": "{:.2f}", "Max drawdown": "{:.1%}",
+               "% thời gian nắm giữ": "{:.0%}", "Số lần vào/ra lệnh": "{:,.0f}"}
+        table = pd.DataFrame(bt.metrics)
+        st.dataframe(
+            pd.DataFrame({col: [fmt[k].format(v) for k, v in table[col].items()] for col in table}, index=table.index),
+            width="stretch",
+        )
+        st.markdown(
+            f"**Chất lượng dự báo**  \n"
+            f"- AUC: **{res.auc:.3f}** (0.5 = đoán mò)  \n"
+            f"- Accuracy: **{res.accuracy:.1%}**  \n"
+            f"- Baseline (luôn đoán tăng): **{res.base_rate:.1%}**  \n"
+            f"- Kiểm định trên **{res.oos['target'].notna().sum():,}** phiên"
+        )
+
+    # ---------------- Ablation: dữ liệu bổ sung có giúp không? ----------------
+    st.subheader(f"🧪 Thêm {extra_names} có giúp mô hình tốt hơn không?")
+    common = res_price.oos.index.intersection(res_extra.oos.index)
+    rows = {}
+    for label, r in (("Chỉ dữ liệu giá", res_price), (f"Giá + {extra_names}", res_extra)):
+        o = r.oos.loc[common]
+        auc, acc, base = score(o)
+        m = run_backtest(df["close"], o["prob_up"], threshold, fee_bps, periods_per_year).metrics["Chiến lược"]
+        rows[label] = {"Số features": len(r.feature_names), "AUC": f"{auc:.3f}", "Accuracy": f"{acc:.1%}",
+                       "Sharpe": f"{m['Sharpe']:.2f}", "CAGR": f"{m['CAGR']:+.1%}",
+                       f"P(tăng) hiện tại": f"{r.latest_prob:.0%}"}
+    st.dataframe(pd.DataFrame(rows).T, width="stretch")
+    a0, a1 = score(res_price.oos.loc[common])[0], score(res_extra.oos.loc[common])[0]
+    if a1 - a0 > 0.01:
+        st.success(f"Dữ liệu bổ sung cải thiện AUC thêm {a1 - a0:+.3f} trên cùng giai đoạn kiểm định.")
+    elif a1 - a0 < -0.01:
+        st.warning(f"Dữ liệu bổ sung làm AUC **giảm** {a1 - a0:+.3f}: tín hiệu quá yếu, thêm feature chỉ làm mô hình dễ overfit hơn.")
+    else:
+        st.info("Khác biệt không đáng kể (|ΔAUC| ≤ 0.01): dữ liệu bổ sung chưa mang lại lợi thế rõ ràng.")
+    st.caption(f"So sánh trên cùng {len(common):,} phiên kiểm định ngoài mẫu, cùng ngưỡng và phí giao dịch.")
+
+    tabs = st.tabs([EXTRA_LABELS[k] for k in cfg.extras if k in extras])
+    for tab, key in zip(tabs, [k for k in cfg.extras if k in extras]):
+        with tab:
+            s = extras[key]
+            s = s[s.index >= view.index[0]]
+            f2 = make_subplots(specs=[[{"secondary_y": True}]])
+            f2.add_trace(go.Scatter(x=view.index, y=view["close"], name=asset_name, line=dict(color="#94a3b8", width=1)),
+                         secondary_y=False)
+            if key == "dxy":
+                f2.add_trace(go.Scatter(x=s.index, y=s, name="DXY", line=dict(color="#2563eb")), secondary_y=True)
+                corr = df["close"].pct_change().corr(s.reindex(df.index).ffill().pct_change().loc[s.index[0]:])
+                st.caption(f"Tương quan lợi suất ngày giữa {asset_name} và DXY trong khung đang xem: **{corr:+.2f}**. "
+                           "DXY tăng (đô la mạnh) thường gây áp lực giảm lên vàng và BTC.")
+            else:
+                fund_ann = s * 365 * 100
+                f2.add_trace(go.Bar(x=fund_ann.index, y=fund_ann, name="Funding (%/năm)",
+                                    marker_color=np.where(fund_ann >= 0, "#10b981", "#ef4444")), secondary_y=True)
+                st.caption(f"Funding hiện tại ≈ **{fund_ann.iloc[-1]:+.1f}%/năm**. Funding dương cao = phe long trả phí "
+                           "cho phe short, thị trường đòn bẩy quá hưng phấn, thường đi trước các nhịp điều chỉnh.")
+            f2.update_layout(height=320, margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
+            f2.update_yaxes(title_text="Giá", secondary_y=False)
+            st.plotly_chart(f2, width="stretch")
+
+with tab_vol:
+    best_label = VOL_MODELS[vol.best]
+    exposure_now = min(1.0, target_vol / (vol_daily * ann))
+    msg = (f"{regime_icon} Biến động dự báo cho {horizon} phiên tới: **{vol_daily * ann:.0%}/năm** "
+           f"(mô hình tốt nhất: {best_label}). Mức **{regime}**: cao hơn {vol.percentile:.0%} các giai đoạn trong lịch sử.")
+    {"Rất cao": st.error, "Cao": st.warning, "Bình thường": st.success, "Thấp": st.info}[regime](msg)
+
+    v1, v2, v3, v4 = st.columns(4)
+    v1.metric("Biến động 22 phiên qua", f"{vol.current_ann:.0%}/năm")
+    v2.metric("Dự báo (mô hình tốt nhất)", f"{vol_daily * ann:.0%}/năm",
+              f"{vol_daily * ann - vol.current_ann:+.0%}", delta_color="inverse")
+    v3.metric(f"Dao động ngày điển hình", f"±{vol_daily:.1%}")
+    v4.metric("Tỉ trọng gợi ý (vol-targeting)", f"{exposure_now:.0%}",
+              help=f"= mục tiêu {target_vol:.0%} / dự báo {vol_daily * ann:.0%}, tối đa 100%")
+
+    # ---- Dự báo vs thực tế
+    oos_view = vol.oos[vol.oos.index >= view.index[0]]
+    fv = go.Figure()
+    fv.add_trace(go.Scatter(x=oos_view.index, y=oos_view["actual"] * ann, name=f"Thực tế ({horizon} phiên sau đó)",
+                            line=dict(color="#94a3b8", width=1)))
+    fv.add_trace(go.Scatter(x=oos_view.index, y=oos_view["naive"] * ann, name=VOL_MODELS["naive"],
+                            line=dict(color="#f59e0b", width=1, dash="dot")))
+    fv.add_trace(go.Scatter(x=oos_view.index, y=oos_view[vol.best] * ann, name=f"{best_label} (dự báo)",
+                            line=dict(color="#2563eb", width=2)))
+    fv.add_trace(go.Scatter(x=[df.index[-1]], y=[vol_daily * ann], mode="markers", name="Dự báo hiện tại",
+                            marker=dict(size=12, color="#ef4444", symbol="star")))
+    fv.update_layout(height=380, yaxis_tickformat=".0%", yaxis_title="Biến động năm hóa",
+                     margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
+    st.plotly_chart(fv, width="stretch")
+    st.caption("Mỗi điểm tại ngày t: đường xanh là dự báo *chỉ dùng dữ liệu đến t*, đường xám là biến động thực tế "
+               f"của {horizon} phiên tiếp theo. Mô hình được huấn luyện lại mỗi 30 phiên (walk-forward).")
+
+    # ---- So sánh mô hình
+    st.subheader("🏁 So sánh các mô hình dự báo biến động")
+    sc = vol.scores.copy()
+    sc.insert(0, "Dự báo hiện tại", [vol.latest[k] * ann for k in VOL_MODELS])
+    display = pd.DataFrame({
+        "Dự báo hiện tại": sc["Dự báo hiện tại"].map("{:.0%}/năm".format).values,
+        "QLIKE (thấp = tốt)": sc["QLIKE"].map("{:.3f}".format).values,
+        "Tốt hơn naive": sc["Tốt hơn naive"].map("{:+.0%}".format).values,
+        "Sai lệch điển hình": sc["Sai số điển hình"].map("±{:.0%}".format).values,
+        "Tương quan": sc["Tương quan"].map("{:.2f}".format).values,
+    }, index=[("⭐ " if k == vol.best else "") + lbl for k, lbl in VOL_MODELS.items()])
+    st.dataframe(display, width="stretch")
+    gain = vol.scores.loc[best_label, "Tốt hơn naive"]
+    st.caption(
+        f"Kiểm định trên {vol.oos['actual'].notna().sum():,} phiên ngoài mẫu. **QLIKE** là thước đo chuẩn cho dự báo biến động, "
+        f"phạt nặng việc *đánh giá thấp* rủi ro. Mô hình tốt nhất giảm sai số **{gain:.0%}** so với naive. "
+        "HAR chỉ là hồi quy tuyến tính trên biến động 1, 5, 22 phiên qua, nhưng thường khó bị đánh bại."
+    )
+
+    # ---- Vol-targeting backtest
+    st.subheader("🎯 Ứng dụng: vol-targeting")
+    st.caption(
+        f"Mỗi ngày nắm giữ tỉ trọng = {target_vol:.0%} / biến động dự báo (tối đa 100%, phần còn lại cầm tiền mặt). "
+        f"Biến động cao thì giảm vị thế, biến động thấp thì tăng lên. Đã trừ phí {fee_bps:.0f} bps trên phần tỉ trọng thay đổi."
+    )
+    positions = {f"VT {VOL_MODELS['naive'].split(' (')[0]}":
+                 vol_target_position(vol.oos["naive"], target_vol, periods_per_year)}
+    if vol.best != "naive":
+        positions[f"VT {best_label.split(' (')[0]}"] = vol_target_position(vol.oos[vol.best], target_vol, periods_per_year)
+    vbt = run_position_backtest(df["close"], positions, fee_bps, periods_per_year)
+
+    lcol, rcol = st.columns([3, 2])
+    with lcol:
+        fe = go.Figure()
+        colors = ["#94a3b8", "#f59e0b", "#2563eb"]
+        for i, name in enumerate(vbt.equity.columns):
+            fe.add_trace(go.Scatter(x=vbt.equity.index, y=vbt.equity[name], name=name,
+                                    line=dict(color=colors[i % 3], width=2 if i == len(vbt.equity.columns) - 1 else 1)))
+        fe.update_layout(height=380, yaxis_type="log", yaxis_title="Giá trị (thang log)",
+                         margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
+        st.plotly_chart(fe, width="stretch")
+    with rcol:
+        vfmt = {"Tổng lợi nhuận": "{:+.0%}", "CAGR": "{:+.1%}", "Sharpe": "{:.2f}", "Max drawdown": "{:.1%}",
+                "Biến động thực tế (năm)": "{:.0%}", "Tỉ trọng trung bình": "{:.0%}"}
+        vt = pd.DataFrame(vbt.metrics)
+        st.dataframe(pd.DataFrame({c: [vfmt[k].format(v) for k, v in vt[c].items()] for c in vt}, index=vt.index),
+                     width="stretch")
+        bh, best_vt = vbt.metrics["Mua & giữ"], vbt.metrics[list(positions)[-1]]
+        st.markdown(
+            f"So với mua & giữ, vol-targeting bằng {best_label.split(' (')[0]}:  \n"
+            f"- Max drawdown: **{bh['Max drawdown']:.0%} → {best_vt['Max drawdown']:.0%}**  \n"
+            f"- Biến động: **{bh['Biến động thực tế (năm)']:.0%} → {best_vt['Biến động thực tế (năm)']:.0%}**  \n"
+            f"- Sharpe: **{bh['Sharpe']:.2f} → {best_vt['Sharpe']:.2f}**"
+        )
+    st.caption("Vol-targeting không giúp kiếm nhiều tiền hơn (vì không dùng đòn bẩy, trung bình nắm ít hơn 100%). "
+               "Lợi ích chính là **giảm các cú sụt sâu** với lợi nhuận điều chỉnh rủi ro tương đương.")
+
+    # ---- Phân phối lịch sử
+    with st.expander("📊 Biến động hiện tại nằm ở đâu trong lịch sử?"):
+        hist = go.Figure(go.Histogram(x=vol.history_ann, nbinsx=60, marker_color="#cbd5e1", name="Lịch sử"))
+        hist.add_vline(x=vol_daily * ann, line_color="#ef4444", line_width=2,
+                       annotation_text=f"Dự báo {vol_daily * ann:.0%}", annotation_position="top")
+        hist.update_layout(height=280, xaxis_tickformat=".0%", xaxis_title=f"Biến động {horizon} phiên (năm hóa)",
+                           margin=dict(t=30, b=10, l=10, r=10), showlegend=False)
+        st.plotly_chart(hist, width="stretch")
+
+with st.expander("ℹ️ Cách đọc kết quả & giới hạn"):
+    st.markdown(
+        """
+- **Xác suất tăng** là đầu ra của mô hình gradient boosting dựa trên ~20 chỉ báo kỹ thuật (lợi suất, biến động, MA, RSI, MACD, Bollinger, ATR...), cộng thêm DXY và funding rate nếu bật.
+- **AUC gần 0.5** nghĩa là mô hình gần như không có lợi thế. Với dữ liệu tài chính, AUC 0.52–0.55 đã được coi là đáng chú ý.
+- **Biên độ ±1σ** lấy từ mô hình dự báo biến động tốt nhất (tab Biến động): khoảng 68% khả năng giá nằm trong vùng này nếu phân phối gần chuẩn.
+- **Dự báo biến động** đáng tin hơn dự báo hướng nhiều: biến động có tính "nhớ", hướng giá thì gần như ngẫu nhiên.
+- Backtest chưa tính trượt giá, thuế, và giả định khớp lệnh ở giá đóng cửa.
+- **VT** = vol-targeting: tỉ trọng nắm giữ điều chỉnh theo biến động dự báo.
+- Kết quả quá khứ không đảm bảo tương lai. **Đây là công cụ nghiên cứu, không phải khuyến nghị đầu tư.**
+        """
+    )

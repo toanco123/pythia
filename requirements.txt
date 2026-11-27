@@ -1,0 +1,7 @@
+streamlit>=1.48
+yfinance>=0.2.50
+pandas>=2.0
+numpy>=1.26
+scikit-learn>=1.4
+plotly>=5.20
+pytest>=8.0

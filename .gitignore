@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+data/
+.playwright-mcp/
+.pytest_cache/
+.streamlit/secrets.toml
