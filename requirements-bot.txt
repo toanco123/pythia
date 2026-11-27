@@ -1,0 +1,5 @@
+# Thư viện tối thiểu cho bot (không cần streamlit/plotly)
+yfinance>=0.2.50
+pandas>=2.0
+numpy>=1.26
+scikit-learn>=1.4

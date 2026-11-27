@@ -38,3 +38,38 @@ Thêm một dòng vào `ASSETS` trong `pythia/data.py`, ví dụ:
 ```
 
 > Công cụ nghiên cứu, không phải khuyến nghị đầu tư.
+
+## 🤖 Bot Telegram báo cáo hằng ngày
+
+Mỗi sáng 8h (giờ Việt Nam) bot gửi tóm tắt từng tài sản: giá, biến động dự báo + mức độ, vùng ±1σ,
+tỉ trọng gợi ý (vol-targeting), xác suất tăng, funding, kèm **cảnh báo** khi:
+biến động ở mức Cao/Rất cao · phiên vừa rồi dao động > 2 lần bình thường · biến động dự báo tăng > 25% · funding cực đoan (> ±30%/năm).
+
+### 1. Tạo bot
+1. Trên Telegram, nhắn `@BotFather` → `/newbot` → đặt tên → nhận **token**.
+2. Nhắn `/start` cho bot vừa tạo (bot chỉ gửi được cho người đã nhắn nó trước).
+3. Lấy chat id:
+   ```bash
+   cp .env.example .env        # điền TELEGRAM_BOT_TOKEN
+   .venv/bin/python bot.py --find-chat-id
+   ```
+   Điền số in ra vào `TELEGRAM_CHAT_ID` trong `.env` (nhiều người nhận: cách nhau bằng dấu phẩy; nhóm: thêm bot vào nhóm rồi chạy lại lệnh).
+
+### 2. Chạy thử trên máy
+```bash
+.venv/bin/python bot.py --dry-run   # chỉ in ra màn hình
+.venv/bin/python bot.py             # gửi thật
+.venv/bin/python bot.py --only-alerts   # chỉ gửi khi có cảnh báo
+```
+
+### 3. Chạy tự động mỗi ngày bằng GitHub Actions
+Không cần bật máy. Thêm 2 secret vào repo:
+```bash
+gh secret set TELEGRAM_BOT_TOKEN
+gh secret set TELEGRAM_CHAT_ID
+```
+Workflow ở `.github/workflows/daily-report.yml`. Thử ngay: tab **Actions** → *Báo cáo Telegram hằng ngày* → **Run workflow**
+(hoặc `gh workflow run daily-report.yml`).
+
+Lưu ý: server GitHub đặt tại Mỹ nên API Binance (funding) bị chặn: dòng funding sẽ không có trong báo cáo, các phần khác không ảnh hưởng.
+GitHub tự tắt lịch chạy nếu repo không có commit nào trong 60 ngày; khi đó vào tab Actions bật lại.
