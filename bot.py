@@ -10,6 +10,7 @@ Cấu hình qua biến môi trường (hoặc file .env cùng thư mục):
     TELEGRAM_BOT_TOKEN=123456:ABC...
     TELEGRAM_CHAT_ID=123456789          # nhiều người nhận: cách nhau bằng dấu phẩy
     PYTHIA_HORIZON=5                    # tùy chọn, số phiên dự báo
+    PYTHIA_ASSETS=BTC-USD,ETH-USD,FPT.VN  # tùy chọn, mặc định tất cả tài sản trong pythia/data.py
 """
 from __future__ import annotations
 
@@ -39,6 +40,8 @@ def main() -> int:
     ap.add_argument("--find-chat-id", action="store_true", help="liệt kê chat_id đã nhắn cho bot")
     ap.add_argument("--only-alerts", action="store_true", help="chỉ gửi khi có cảnh báo")
     ap.add_argument("--horizon", type=int, default=int(os.environ.get("PYTHIA_HORIZON", 5)))
+    ap.add_argument("--assets", default=os.environ.get("PYTHIA_ASSETS", ""),
+                    help="danh sách mã Yahoo, cách nhau bằng dấu phẩy (mặc định: tất cả)")
     args = ap.parse_args()
 
     from pythia.telegram import find_chat_ids, send_message
@@ -56,7 +59,8 @@ def main() -> int:
 
     from pythia.report import build_daily_report
 
-    text, n_alerts = build_daily_report(args.horizon)
+    assets = [a.strip() for a in args.assets.split(",") if a.strip()] or None
+    text, n_alerts = build_daily_report(args.horizon, assets)
     if args.dry_run:
         print(text)
         return 0

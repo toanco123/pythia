@@ -1,4 +1,4 @@
-"""Pythia: demo dự báo xu hướng & biến động BTC / Vàng.  Chạy:  streamlit run app.py"""
+"""Pythia: demo dự báo xu hướng & biến động crypto, vàng, cổ phiếu VN.  Chạy:  streamlit run app.py"""
 from __future__ import annotations
 
 import numpy as np
@@ -8,7 +8,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from pythia.backtest import run_backtest, run_position_backtest
-from pythia.data import ASSETS, EXTRA_LABELS, load_extras, load_prices
+from pythia.data import ASSETS, EXTRA_LABELS, fmt_price, get_asset, load_extras, load_prices
 from pythia.features import rsi
 from pythia.model import forecast, score
 from pythia.volatility import MODELS as VOL_MODELS
@@ -22,30 +22,44 @@ def get_prices(ticker: str) -> pd.DataFrame:
     return load_prices(ticker)
 
 
+# Các hàm cache nhận "asset_key": tên trong ASSETS hoặc một mã Yahoo bất kỳ
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def get_extras(asset_name: str) -> dict:
-    return load_extras(ASSETS[asset_name])
+def get_extras(asset_key: str) -> dict:
+    return load_extras(get_asset(asset_key))
 
 
 @st.cache_data(show_spinner=False)
-def get_forecast(asset_name: str, horizon: int, last_date: str, use_extras: bool):
+def get_forecast(asset_key: str, horizon: int, last_date: str, use_extras: bool):
     # last_date nằm trong cache key: khi có dữ liệu mới thì tính lại
-    cfg = ASSETS[asset_name]
-    extras = get_extras(asset_name) if use_extras else None
+    cfg = get_asset(asset_key)
+    extras = get_extras(asset_key) if use_extras else None
     return forecast(get_prices(cfg.ticker), horizon, extras)
 
 
 @st.cache_data(show_spinner=False)
-def get_vol(asset_name: str, horizon: int, last_date: str):
-    cfg = ASSETS[asset_name]
-    return forecast_vol(get_prices(cfg.ticker), horizon, cfg.periods_per_year, get_extras(asset_name))
+def get_vol(asset_key: str, horizon: int, last_date: str):
+    cfg = get_asset(asset_key)
+    return forecast_vol(get_prices(cfg.ticker), horizon, cfg.periods_per_year, get_extras(asset_key))
+
+
+MIN_HISTORY = 800  # walk-forward cần ~500 phiên train + vài trăm phiên kiểm định
+CUSTOM = "➕ Mã khác (Yahoo Finance)…"
 
 
 # ---------------- Sidebar ----------------
 st.sidebar.title("🔮 Pythia")
-asset_name = st.sidebar.selectbox("Tài sản", list(ASSETS))
-cfg = ASSETS[asset_name]
-ticker, periods_per_year = cfg.ticker, cfg.periods_per_year
+choice = st.sidebar.selectbox("Tài sản", list(ASSETS) + [CUSTOM])
+if choice == CUSTOM:
+    custom = st.sidebar.text_input("Mã trên Yahoo Finance", placeholder="VD: SOL-USD, VIC.VN, AAPL, SI=F",
+                                   help="Tra mã tại finance.yahoo.com. Cổ phiếu HOSE thêm đuôi .VN").strip().upper()
+    if not custom:
+        st.info("👈 Nhập một mã ở thanh bên để bắt đầu, ví dụ `SOL-USD`, `VIC.VN`, `AAPL`.")
+        st.stop()
+    asset_name = custom
+else:
+    asset_name = choice
+cfg = get_asset(asset_name)
+ticker, periods_per_year, currency = cfg.ticker, cfg.periods_per_year, cfg.currency
 horizon = st.sidebar.select_slider("Dự báo cho bao nhiêu phiên tới", options=[1, 3, 5, 10, 20], value=5)
 chart_range = st.sidebar.select_slider("Hiển thị biểu đồ", options=["3T", "6T", "1N", "2N", "5N", "Tất cả"], value="1N")
 
@@ -56,8 +70,7 @@ use_extras = st.sidebar.toggle(f"Dùng dữ liệu bổ sung ({extra_names})", v
 st.sidebar.markdown("---")
 st.sidebar.subheader("Backtest")
 threshold = st.sidebar.slider("Xu hướng: mua khi P(tăng) >", 0.40, 0.70, 0.55, 0.01)
-default_target = {365: 45, 252: 13}.get(periods_per_year, 20)
-target_vol = st.sidebar.slider("Biến động: mục tiêu vol-targeting (%/năm)", 5, 100, default_target, 1,
+target_vol = st.sidebar.slider("Biến động: mục tiêu vol-targeting (%/năm)", 5, 100, int(round(cfg.target_vol * 100)), 1,
                                key=f"tv_{asset_name}",
                                help="Tỉ trọng nắm giữ = mục tiêu / biến động dự báo, tối đa 100% (không đòn bẩy).") / 100
 fee_bps = st.sidebar.number_input("Phí mỗi lần giao dịch (bps, 10 = 0.1%)", 0.0, 100.0, 10.0, 1.0)
@@ -74,6 +87,10 @@ try:
         extras = get_extras(asset_name)
 except Exception as e:  # noqa: BLE001
     st.error(f"Không tải được dữ liệu: {e}")
+    st.stop()
+
+if len(df) < MIN_HISTORY:
+    st.error(f"{ticker} chỉ có {len(df)} phiên dữ liệu, cần ít nhất {MIN_HISTORY} để huấn luyện và kiểm định mô hình.")
     st.stop()
 
 for src, err in extras.get("_errors", {}).items():
@@ -101,7 +118,7 @@ st.caption(f"Dữ liệu đến ngày {df.index[-1]:%d/%m/%Y} · {len(df):,} phi
            f"mô hình: {'giá + ' + extra_names if use_extras else 'chỉ dữ liệu giá'} ({len(res.feature_names)} features)")
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Giá đóng cửa", f"${last:,.2f}", f"{last / prev - 1:+.2%}")
+c1.metric("Giá đóng cửa", fmt_price(last, currency), f"{last / prev - 1:+.2%}")
 direction = "nghiêng TĂNG" if res.latest_prob >= 0.5 else "nghiêng GIẢM"
 c2.metric(f"Xác suất tăng sau {horizon} phiên", f"{res.latest_prob:.0%}",
           f"{res.latest_prob - 0.5:+.0%} · {direction}")
@@ -110,7 +127,8 @@ c3.metric(f"Biến động dự báo ({horizon} phiên tới)", f"{vol_daily * a
           f"{vol_daily * ann - vol.current_ann:+.0%} so với 22 phiên qua", delta_color="inverse")
 c3.caption(f"{regime_icon} Mức **{regime}** · cao hơn {vol.percentile:.0%} lịch sử")
 c4.metric(f"Biên độ dự kiến (±1σ, {horizon} phiên)", f"±{expected_move:.1%}")
-c4.caption(f"Vùng giá: \\${last * (1 - expected_move):,.0f} – \\${last * (1 + expected_move):,.0f}")
+price_range = f"{fmt_price(last * (1 - expected_move), currency)} – {fmt_price(last * (1 + expected_move), currency)}"
+c4.caption("Vùng giá: " + price_range.replace("$", "\\$"))
 
 tab_trend, tab_vol = st.tabs(["📈 Xu hướng (lên/xuống)", "🌊 Biến động"])
 
@@ -162,7 +180,7 @@ with tab_trend:
 
     fig.update_layout(height=750, xaxis_rangeslider_visible=False, margin=dict(t=30, b=10, l=10, r=10),
                       legend=dict(orientation="h", y=1.04, x=0))
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig)
 
     # ---------------- Backtest ----------------
     st.subheader("📊 Backtest walk-forward")
@@ -178,7 +196,7 @@ with tab_trend:
         eq.add_trace(go.Scatter(x=bt.equity.index, y=bt.equity["buy_hold"], name="Mua & giữ", line=dict(color="#94a3b8")))
         eq.update_layout(height=380, yaxis_type="log", yaxis_title="Giá trị (1 = vốn ban đầu, thang log)",
                          margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.08))
-        st.plotly_chart(eq, width="stretch")
+        st.plotly_chart(eq)
     with right:
         fmt = {"Tổng lợi nhuận": "{:+.0%}", "CAGR": "{:+.1%}", "Sharpe": "{:.2f}", "Max drawdown": "{:.1%}",
                "% thời gian nắm giữ": "{:.0%}", "Số lần vào/ra lệnh": "{:,.0f}"}
@@ -237,7 +255,7 @@ with tab_trend:
                            "cho phe short, thị trường đòn bẩy quá hưng phấn, thường đi trước các nhịp điều chỉnh.")
             f2.update_layout(height=320, margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
             f2.update_yaxes(title_text="Giá", secondary_y=False)
-            st.plotly_chart(f2, width="stretch")
+            st.plotly_chart(f2)
 
 with tab_vol:
     best_label = VOL_MODELS[vol.best]
@@ -267,7 +285,7 @@ with tab_vol:
                             marker=dict(size=12, color="#ef4444", symbol="star")))
     fv.update_layout(height=380, yaxis_tickformat=".0%", yaxis_title="Biến động năm hóa",
                      margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
-    st.plotly_chart(fv, width="stretch")
+    st.plotly_chart(fv)
     st.caption("Mỗi điểm tại ngày t: đường xanh là dự báo *chỉ dùng dữ liệu đến t*, đường xám là biến động thực tế "
                f"của {horizon} phiên tiếp theo. Mô hình được huấn luyện lại mỗi 30 phiên (walk-forward).")
 
@@ -311,7 +329,7 @@ with tab_vol:
                                     line=dict(color=colors[i % 3], width=2 if i == len(vbt.equity.columns) - 1 else 1)))
         fe.update_layout(height=380, yaxis_type="log", yaxis_title="Giá trị (thang log)",
                          margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", y=1.1))
-        st.plotly_chart(fe, width="stretch")
+        st.plotly_chart(fe)
     with rcol:
         vfmt = {"Tổng lợi nhuận": "{:+.0%}", "CAGR": "{:+.1%}", "Sharpe": "{:.2f}", "Max drawdown": "{:.1%}",
                 "Biến động thực tế (năm)": "{:.0%}", "Tỉ trọng trung bình": "{:.0%}"}
@@ -335,7 +353,7 @@ with tab_vol:
                        annotation_text=f"Dự báo {vol_daily * ann:.0%}", annotation_position="top")
         hist.update_layout(height=280, xaxis_tickformat=".0%", xaxis_title=f"Biến động {horizon} phiên (năm hóa)",
                            margin=dict(t=30, b=10, l=10, r=10), showlegend=False)
-        st.plotly_chart(hist, width="stretch")
+        st.plotly_chart(hist)
 
 with st.expander("ℹ️ Cách đọc kết quả & giới hạn"):
     st.markdown(

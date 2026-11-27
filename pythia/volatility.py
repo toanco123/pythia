@@ -174,10 +174,11 @@ class VolForecast:
     current_ann: float              # biến động 22 phiên vừa qua (năm hóa)
 
 
-def forecast_vol(df: pd.DataFrame, horizon: int, periods_per_year: int, extras: dict | None = None) -> VolForecast:
+def forecast_vol(df: pd.DataFrame, horizon: int, periods_per_year: int, extras: dict | None = None,
+                 retrain_every: int = 30) -> VolForecast:
     X = vol_features(df, extras)
     y = vol_target(df, horizon)
-    oos = walk_forward_vol(X, y, horizon)
+    oos = walk_forward_vol(X, y, horizon, retrain_every=retrain_every)
     scores = vol_scores(oos)
     keys = list(MODELS)
     best = keys[int(np.argmin(scores["QLIKE"].values))]

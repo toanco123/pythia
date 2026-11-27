@@ -7,13 +7,13 @@ from html import escape
 import numpy as np
 import pandas as pd
 
-from .data import ASSETS, load_extras, load_prices
+from .data import ASSETS, AssetConfig, fmt_price, get_asset, load_extras, load_prices
 from .model import forecast
 from .volatility import MODELS as VOL_MODELS
 from .volatility import forecast_vol, regime_label
 
-# Biến động mục tiêu mặc định cho vol-targeting (giống giá trị mặc định trên app)
-DEFAULT_TARGET_VOL = {365: 0.45, 252: 0.13}
+# Bot chạy trên máy yếu (GitHub Actions) với nhiều tài sản: huấn luyện lại thưa hơn app
+REPORT_RETRAIN_EVERY = 60
 FUNDING_EXTREME_ANN = 0.30   # |funding năm hóa| > 30% coi là cực đoan
 SHOCK_SIGMA = 2.0            # phiên vừa rồi biến động > 2σ dự báo -> cảnh báo
 
@@ -21,6 +21,7 @@ SHOCK_SIGMA = 2.0            # phiên vừa rồi biến động > 2σ dự báo
 @dataclass
 class AssetSummary:
     name: str
+    currency: str
     date: pd.Timestamp
     price: float
     change: float                 # % thay đổi phiên gần nhất
@@ -39,20 +40,22 @@ class AssetSummary:
     alerts: list = field(default_factory=list)
 
 
-def summarize_asset(name: str, df: pd.DataFrame, extras: dict, horizon: int, periods_per_year: int) -> AssetSummary:
+def summarize_asset(name: str, df: pd.DataFrame, extras: dict, horizon: int, cfg: AssetConfig,
+                    retrain_every: int = REPORT_RETRAIN_EVERY) -> AssetSummary:
+    periods_per_year = cfg.periods_per_year
     ann = np.sqrt(periods_per_year)
-    vol = forecast_vol(df, horizon, periods_per_year, extras)
+    vol = forecast_vol(df, horizon, periods_per_year, extras, retrain_every=retrain_every)
     vol_daily = vol.latest[vol.best]
     regime, icon = regime_label(vol.percentile)
     # Mô hình xu hướng chỉ dùng giá: trong kiểm định, thêm DXY/funding không giúp ích
-    trend = forecast(df, horizon)
+    trend = forecast(df, horizon, retrain_every=retrain_every)
 
     price, prev = float(df["close"].iloc[-1]), float(df["close"].iloc[-2])
     change = price / prev - 1
-    target = DEFAULT_TARGET_VOL.get(periods_per_year, 0.20)
+    target = cfg.target_vol
 
     s = AssetSummary(
-        name=name, date=df.index[-1], price=price, change=change,
+        name=name, currency=cfg.currency, date=df.index[-1], price=price, change=change,
         vol_ann=vol_daily * ann, vol_current_ann=vol.current_ann, vol_daily=vol_daily,
         vol_model=VOL_MODELS[vol.best].split(" (")[0], percentile=vol.percentile,
         regime=regime, regime_icon=icon, move=vol_daily * np.sqrt(horizon),
@@ -65,7 +68,8 @@ def summarize_asset(name: str, df: pd.DataFrame, extras: dict, horizon: int, per
         s.funding_ann = float(funding.iloc[-1] * 365)
 
     # ---- Cảnh báo (không cần lưu trạng thái giữa các lần chạy)
-    if regime in ("Cao", "Rất cao"):
+    # Chỉ cảnh báo mức "Rất cao" để tránh báo động mỗi ngày; mức "Cao" vẫn hiện bằng biểu tượng 🟠
+    if regime == "Rất cao":
         s.alerts.append(f"Biến động mức <b>{regime}</b> (cao hơn {vol.percentile:.0%} lịch sử): cân nhắc giảm vị thế.")
     # So sánh phiên vừa rồi với biến động kỳ vọng *trước* phiên đó (dự báo 1 phiên từ biến động 22 phiên trước)
     r = np.log(df["close"]).diff()
@@ -80,23 +84,16 @@ def summarize_asset(name: str, df: pd.DataFrame, extras: dict, horizon: int, per
     return s
 
 
-def _fmt_price(x: float) -> str:
-    return f"${x:,.0f}" if x >= 1000 else f"${x:,.2f}"
-
-
 def format_asset(s: AssetSummary, horizon: int) -> str:
     lo, hi = s.price * (1 - s.move), s.price * (1 + s.move)
     arrow = "🟢" if s.change >= 0 else "🔴"
     lines = [
-        f"<b>{escape(s.name)}</b>  {_fmt_price(s.price)}  {arrow} {s.change:+.2%}",
+        f"<b>{escape(s.name)}</b>  {fmt_price(s.price, s.currency)}  {arrow} {s.change:+.2%}",
         f"{s.regime_icon} Biến động {horizon} phiên tới: <b>{s.vol_ann:.0%}/năm</b> ({s.regime}, {s.vol_model})",
-        f"📏 Vùng ±1σ: {_fmt_price(lo)} – {_fmt_price(hi)} (±{s.move:.1%})",
+        f"📏 Vùng ±1σ: {fmt_price(lo, s.currency)} – {fmt_price(hi, s.currency)} (±{s.move:.1%})",
         f"🎯 Tỉ trọng gợi ý (vol-targeting): <b>{s.exposure:.0%}</b>",
     ]
-    trend = f"🧭 P(tăng {horizon} phiên): {s.prob_up:.0%}"
-    if s.trend_auc < 0.52:
-        trend += " <i>(mô hình hướng chưa hơn đoán mò, chỉ tham khảo)</i>"
-    lines.append(trend)
+    lines.append(f"🧭 P(tăng {horizon} phiên): {s.prob_up:.0%}{'*' if s.trend_auc < 0.52 else ''}")
     if s.funding_ann is not None:
         lines.append(f"💸 Funding: {s.funding_ann:+.1%}/năm")
     for a in s.alerts:
@@ -112,19 +109,28 @@ def format_report(summaries: list[AssetSummary], horizon: int, errors: list[str]
     blocks = [header] + [format_asset(s, horizon) for s in summaries]
     for e in errors or []:
         blocks.append(f"❌ {escape(e)}")
-    blocks.append("<i>Công cụ nghiên cứu, không phải khuyến nghị đầu tư.</i>")
+    footer = []
+    if any(s.trend_auc < 0.52 for s in summaries):
+        footer.append("* Mô hình dự báo hướng chưa hơn đoán mò trong kiểm định: chỉ tham khảo. "
+                      "Dự báo biến động đáng tin hơn nhiều.")
+    footer.append("Công cụ nghiên cứu, không phải khuyến nghị đầu tư.")
+    blocks.append("<i>" + "\n".join(footer) + "</i>")
     return "\n\n".join(blocks)
 
 
-def build_daily_report(horizon: int = 5, asset_names: list[str] | None = None) -> tuple[str, int]:
-    """Tải dữ liệu mới nhất, chạy mô hình, trả về (tin nhắn HTML, số cảnh báo)."""
+def build_daily_report(horizon: int = 5, asset_keys: list[str] | None = None) -> tuple[str, int]:
+    """Tải dữ liệu mới nhất, chạy mô hình, trả về (tin nhắn HTML, số cảnh báo).
+
+    asset_keys: tên trong ASSETS hoặc mã Yahoo (VD "BTC-USD", "FPT.VN"); mặc định tất cả ASSETS.
+    """
     summaries, errors = [], []
-    for name in asset_names or list(ASSETS):
-        cfg = ASSETS[name]
+    for key in asset_keys or list(ASSETS):
+        cfg = get_asset(key)
+        name = next((n for n, c in ASSETS.items() if c == cfg), cfg.ticker)
         try:
             df = load_prices(cfg.ticker, force=True)
             extras = load_extras(cfg, force=True)
-            summaries.append(summarize_asset(name, df, extras, horizon, cfg.periods_per_year))
+            summaries.append(summarize_asset(name, df, extras, horizon, cfg))
         except Exception as e:  # noqa: BLE001  một tài sản lỗi không làm hỏng cả báo cáo
             errors.append(f"{name}: {e}")
     return format_report(summaries, horizon, errors), sum(len(s.alerts) for s in summaries)

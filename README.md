@@ -1,6 +1,9 @@
 # 🔮 Pythia
 
-Demo dự báo **xu hướng** và **biến động** của **Bitcoin** và **Vàng**, có giao diện Streamlit.
+Demo dự báo **xu hướng** và **biến động** cho crypto, vàng và cổ phiếu Việt Nam, có giao diện Streamlit và bot Telegram.
+
+**Tài sản có sẵn:** Bitcoin, Ethereum, Vàng, VN30 (ETF E1VFVN30), FPT, VCB, HPG, VNM, MWG, TCB.
+Ngoài ra nhập được **mã bất kỳ trên Yahoo Finance** ngay trên giao diện (VD `SOL-USD`, `VIC.VN`, `AAPL`, `SI=F`).
 
 - **📈 Xu hướng**: xác suất tăng sau N phiên (gradient boosting, chỉ báo kỹ thuật + DXY + funding rate).
   Kết quả kiểm định trung thực: gần như không hơn đoán mò, đúng như kỳ vọng với hướng giá.
@@ -30,20 +33,28 @@ python3 -m venv .venv
 
 ## Thêm tài sản
 
-Thêm một dòng vào `ASSETS` trong `pythia/data.py`, ví dụ:
+- **Tạm thời:** chọn *➕ Mã khác (Yahoo Finance)…* trên thanh bên và nhập mã. Cần ít nhất 800 phiên lịch sử.
+- **Cố định trong danh sách:** thêm một dòng vào `ASSETS` trong `pythia/data.py`:
 
 ```python
-"Ethereum (ETH)": AssetConfig("ETH-USD", 365, ("dxy", "funding"), funding_symbol="ETHUSDT"),
-"Apple": AssetConfig("AAPL", 252, ("dxy",)),
+"Vingroup (VIC)": _vn("VIC.VN", target=0.30),                 # cổ phiếu HOSE: đuôi .VN
+"Solana (SOL)": _crypto("SOL-USD", "SOLUSDT", target=0.70),   # crypto có funding Binance
+"Apple": AssetConfig("AAPL", 252, ("dxy",), target_vol=0.25),
 ```
+
+### Lưu ý dữ liệu cổ phiếu Việt Nam
+- Nguồn Yahoo Finance; Yahoo không có lịch sử VN-Index nên dùng ETF E1VFVN30 làm đại diện thị trường.
+- Tự bỏ các dòng ngày nghỉ lễ mà Yahoo chèn vào (khối lượng 0, giá đứng yên).
+- HOSE giới hạn ±7%/phiên: phiên nào biến động quá 15% được coi là chia tách / cổ tức cổ phiếu chưa điều chỉnh
+  (VD VCB 03/03/2025 -33%) và giá trước đó được điều chỉnh ngược.
 
 > Công cụ nghiên cứu, không phải khuyến nghị đầu tư.
 
 ## 🤖 Bot Telegram báo cáo hằng ngày
 
-Mỗi sáng 8h (giờ Việt Nam) bot gửi tóm tắt từng tài sản: giá, biến động dự báo + mức độ, vùng ±1σ,
+Mỗi sáng 8h (giờ Việt Nam) bot gửi tóm tắt từng tài sản (mặc định tất cả; chọn bớt bằng `PYTHIA_ASSETS=BTC-USD,FPT.VN` trong `.env` hoặc *Variables* của GitHub Actions): giá, biến động dự báo + mức độ, vùng ±1σ,
 tỉ trọng gợi ý (vol-targeting), xác suất tăng, funding, kèm **cảnh báo** khi:
-biến động ở mức Cao/Rất cao · phiên vừa rồi dao động > 2 lần bình thường · biến động dự báo tăng > 25% · funding cực đoan (> ±30%/năm).
+biến động ở mức Rất cao (> 90% lịch sử) · phiên vừa rồi dao động > 2 lần bình thường · biến động dự báo tăng > 25% · funding cực đoan (> ±30%/năm).
 
 ### 1. Tạo bot
 1. Trên Telegram, nhắn `@BotFather` → `/newbot` → đặt tên → nhận **token**.

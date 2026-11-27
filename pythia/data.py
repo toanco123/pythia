@@ -16,12 +16,59 @@ class AssetConfig:
     periods_per_year: int           # số phiên / năm (để năm hóa Sharpe)
     extras: tuple = field(default_factory=tuple)   # dữ liệu bổ sung dùng cho tài sản này
     funding_symbol: str = ""        # mã hợp đồng perpetual trên Binance (nếu có "funding")
+    currency: str = "USD"           # "USD" hoặc "VND", chỉ để hiển thị
+    target_vol: float = 0.20        # biến động mục tiêu mặc định cho vol-targeting (năm hóa)
+
+
+def _crypto(ticker: str, binance: str, target: float) -> AssetConfig:
+    return AssetConfig(ticker, 365, ("dxy", "funding"), funding_symbol=binance, target_vol=target)
+
+
+def _vn(ticker: str, target: float = 0.25) -> AssetConfig:
+    return AssetConfig(ticker, 250, ("dxy",), currency="VND", target_vol=target)
 
 
 ASSETS: dict[str, AssetConfig] = {
-    "Bitcoin (BTC)": AssetConfig("BTC-USD", 365, ("dxy", "funding"), funding_symbol="BTCUSDT"),
-    "Vàng (Gold futures)": AssetConfig("GC=F", 252, ("dxy",)),
+    # Crypto
+    "Bitcoin (BTC)": _crypto("BTC-USD", "BTCUSDT", 0.45),
+    "Ethereum (ETH)": _crypto("ETH-USD", "ETHUSDT", 0.60),
+    # Hàng hóa
+    "Vàng (Gold futures)": AssetConfig("GC=F", 252, ("dxy",), target_vol=0.13),
+    # Cổ phiếu Việt Nam (HOSE). Yahoo không có lịch sử VN-Index -> dùng ETF mô phỏng VN30
+    "VN30 (ETF E1VFVN30)": _vn("E1VFVN30.VN", 0.18),
+    "FPT": _vn("FPT.VN"),
+    "Vietcombank (VCB)": _vn("VCB.VN"),
+    "Hòa Phát (HPG)": _vn("HPG.VN", 0.30),
+    "Vinamilk (VNM)": _vn("VNM.VN", 0.20),
+    "Thế Giới Di Động (MWG)": _vn("MWG.VN", 0.30),
+    "Techcombank (TCB)": _vn("TCB.VN", 0.30),
 }
+
+
+def custom_asset(ticker: str) -> AssetConfig:
+    """Cấu hình đoán từ mã Yahoo bất kỳ: crypto (-USD) giao dịch 365 ngày, .VN là cổ phiếu Việt Nam."""
+    t = ticker.strip().upper()
+    if t.endswith("-USD"):
+        return AssetConfig(t, 365, ("dxy",), target_vol=0.50)
+    if t.endswith(".VN"):
+        return _vn(t)
+    return AssetConfig(t, 252, ("dxy",))
+
+
+def get_asset(key: str) -> AssetConfig:
+    """Tên trong ASSETS, hoặc một mã Yahoo bất kỳ."""
+    if key in ASSETS:
+        return ASSETS[key]
+    for cfg in ASSETS.values():
+        if cfg.ticker.upper() == key.strip().upper():
+            return cfg
+    return custom_asset(key)
+
+
+def fmt_price(x: float, currency: str = "USD") -> str:
+    if currency == "VND":
+        return f"{x:,.0f} ₫".replace(",", ".")
+    return f"${x:,.0f}" if abs(x) >= 1000 else f"${x:,.2f}"
 
 EXTRA_LABELS = {"dxy": "DXY (chỉ số đô la Mỹ)", "funding": "Funding rate (Binance perpetual)"}
 
@@ -49,13 +96,49 @@ def _normalize(raw: pd.DataFrame) -> pd.DataFrame:
     return df.dropna(subset=["close"])
 
 
+def drop_no_trade(df: pd.DataFrame) -> pd.DataFrame:
+    """Bỏ các dòng không có giao dịch thật: khối lượng 0 và giá đứng yên (high == low).
+
+    Yahoo hay chèn những dòng như vậy vào ngày nghỉ lễ của sàn Việt Nam; giữ lại sẽ
+    tạo lợi suất 0 giả và làm biến động bị đánh giá thấp.
+    """
+    if "volume" not in df:
+        return df
+    fake = (df["volume"].fillna(0) == 0) & (df["high"] == df["low"])
+    return df[~fake]
+
+
+# Biên độ dao động tối đa một phiên trên HOSE là ±7%. Biến động vượt xa mức này (ngưỡng 15%)
+# chỉ có thể là chia tách / cổ tức bằng cổ phiếu Yahoo chưa điều chỉnh, hoặc dữ liệu lỗi.
+VN_MAX_DAILY_MOVE = 0.15
+
+
+def fix_unadjusted_jumps(df: pd.DataFrame, max_move: float) -> pd.DataFrame:
+    """Điều chỉnh ngược giá trước mỗi cú nhảy bất thường để phiên đó có lợi suất 0
+    (giống cách sàn điều chỉnh giá tham chiếu khi chia cổ tức bằng cổ phiếu)."""
+    out = df.copy()
+    price_cols = [c for c in ("open", "high", "low", "close") if c in out]
+    ratio = out["close"] / out["close"].shift(1)
+    for date in ratio.index[(ratio - 1).abs() > max_move]:
+        r = out.loc[date, "close"] / out["close"].shift(1).loc[date]
+        out.loc[out.index < date, price_cols] *= r
+    return out
+
+
+def _clean(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    df = drop_no_trade(df)
+    if ticker.upper().endswith(".VN"):
+        df = fix_unadjusted_jumps(df, VN_MAX_DAILY_MOVE)
+    return df
+
+
 def load_prices(ticker: str, start: str = "2014-01-01", force: bool = False) -> pd.DataFrame:
     """Trả về DataFrame OHLCV, ưu tiên đọc cache nếu còn mới."""
     CACHE_DIR.mkdir(exist_ok=True)
-    cache = CACHE_DIR / f"{ticker.replace('=', '_')}.csv"
+    cache = CACHE_DIR / f"{ticker.replace('=', '_').replace('^', '_')}.csv"
 
     if not force and _fresh(cache):
-        return pd.read_csv(cache, index_col="date", parse_dates=True)
+        return _clean(pd.read_csv(cache, index_col="date", parse_dates=True), ticker)
 
     import yfinance as yf
 
@@ -66,12 +149,12 @@ def load_prices(ticker: str, start: str = "2014-01-01", force: bool = False) -> 
 
     if raw is None or raw.empty:
         if cache.exists():  # mất mạng -> dùng cache cũ
-            return pd.read_csv(cache, index_col="date", parse_dates=True)
-        raise RuntimeError(f"Không tải được dữ liệu cho {ticker}")
+            return _clean(pd.read_csv(cache, index_col="date", parse_dates=True), ticker)
+        raise RuntimeError(f"Không tải được dữ liệu cho {ticker} (kiểm tra lại mã trên finance.yahoo.com)")
 
     df = _normalize(raw)
-    df.to_csv(cache)
-    return df
+    df.to_csv(cache)  # cache lưu dữ liệu gốc, việc làm sạch luôn chạy khi đọc
+    return _clean(df, ticker)
 
 
 # ---------------------------------------------------------------- Funding rate
