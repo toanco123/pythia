@@ -84,7 +84,6 @@ hiểu cả câu, loại tin không liên quan đến giá, và viết 1-2 câu 
 
 1. Tạo key tại [console.anthropic.com](https://console.anthropic.com) → *API Keys*.
 2. Thêm vào `.env`: `ANTHROPIC_API_KEY=sk-ant-...` (app và bot đều đọc file này).
-3. Cho bot trên GitHub Actions: `gh secret set ANTHROPIC_API_KEY` (dán key khi được hỏi).
 
 Mặc định dùng `claude-opus-5-5` với effort thấp, mỗi tài sản 1 request (~40 tiêu đề), kết quả cache
 theo danh sách tin nên mở lại app không tốn thêm. Đổi model bằng `PYTHIA_LLM_MODEL`
@@ -92,7 +91,7 @@ theo danh sách tin nên mở lại app không tốn thêm. Đổi model bằng 
 
 ## 🤖 Bot Telegram báo cáo hằng ngày
 
-Mỗi sáng 8h (giờ Việt Nam) bot gửi tóm tắt từng tài sản (mặc định tất cả; chọn bớt bằng `PYTHIA_ASSETS=BTC-USD,FPT.VN` trong `.env` hoặc *Variables* của GitHub Actions): giá, biến động dự báo + mức độ, vùng ±1σ,
+Mỗi lần chạy, bot gửi tóm tắt từng tài sản (mặc định tất cả; chọn bớt bằng `PYTHIA_ASSETS=BTC-USD,FPT.VN` trong `.env`): giá, biến động dự báo + mức độ, vùng ±1σ,
 tỉ trọng gợi ý (vol-targeting), xác suất tăng, funding, Fear & Greed (crypto), cảm xúc tin tức 3 ngày + tiêu đề nổi bật, kèm **cảnh báo** khi:
 biến động ở mức Rất cao (> 90% lịch sử) · phiên vừa rồi dao động > 2 lần bình thường · biến động dự báo tăng > 25% · funding cực đoan (> ±30%/năm).
 
@@ -113,14 +112,10 @@ biến động ở mức Rất cao (> 90% lịch sử) · phiên vừa rồi dao
 .venv/bin/python bot.py --only-alerts   # chỉ gửi khi có cảnh báo
 ```
 
-### 3. Chạy tự động mỗi ngày bằng GitHub Actions
-Không cần bật máy. Thêm 2 secret vào repo:
+### 3. Chạy tự động mỗi ngày (tùy chọn)
+Bot không tự chạy theo lịch. Muốn nhận mỗi sáng thì hẹn giờ trên máy bằng cron (máy phải đang bật), VD 8h hằng ngày:
 ```bash
-gh secret set TELEGRAM_BOT_TOKEN
-gh secret set TELEGRAM_CHAT_ID
+crontab -e
+# thêm dòng:
+0 8 * * * cd /đường/dẫn/tới/pythia && .venv/bin/python bot.py
 ```
-Workflow ở `.github/workflows/daily-report.yml`. Thử ngay: tab **Actions** → *Báo cáo Telegram hằng ngày* → **Run workflow**
-(hoặc `gh workflow run daily-report.yml`).
-
-Lưu ý: server GitHub đặt tại Mỹ nên API Binance (funding) bị chặn: dòng funding sẽ không có trong báo cáo, các phần khác không ảnh hưởng.
-GitHub tự tắt lịch chạy nếu repo không có commit nào trong 60 ngày; khi đó vào tab Actions bật lại.
